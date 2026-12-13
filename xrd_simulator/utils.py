@@ -687,14 +687,14 @@ def print_memory_report(
 
     # Inline VRAM summary (CUDA only)
     cuda_selected = get_selected_device() == "cuda"
-    report = return_device_memory()
+    report = return_device_memory(f"cuda:{device_index}" if cuda_selected else "cpu")
 
     if cuda_selected and include_cuda:
         device_props = torch.cuda.get_device_properties(device_index)
         total_memory = device_props.total_memory / (1024**3)
         allocated = torch.cuda.memory_allocated(device_index) / (1024**3)
         reserved = torch.cuda.memory_reserved(device_index) / (1024**3)
-        free_memory = total_memory - reserved
+        free_memory = report["free_gb"]
         utilization = (allocated / total_memory) * 100 if total_memory else 0.0
 
         print("\n" + "=" * 60)
@@ -774,14 +774,14 @@ def print_memory_report(
     return report
 
 
-def return_device_memory() -> dict[str, float]:
-    """Return available and free memory for the current device (CUDA or CPU)."""
+def return_device_memory(device=None) -> dict[str, float | str]:
+    """Total and free GiB on the specified device, defaulting to the active one."""
     if torch is None:
         return {"device": "none", "available_gb": 0.0, "free_gb": 0.0}
 
     # Detect active backend
-    backend = get_selected_device()
-    if backend != "cuda":
+    target = torch.device(get_selected_device() if device is None else device)
+    if target.type != "cuda":
         # CPU path
         try:
             import psutil  # type: ignore
@@ -795,24 +795,20 @@ def return_device_memory() -> dict[str, float]:
         except Exception:
             return {"device": "cpu", "available_gb": 0.0, "free_gb": 0.0}
 
-    # CUDA path: use currently selected device
+    # memory_reserved() only measures this process, so subtracting it from
+    # device capacity would count other applications' allocations as free.
+    index = target.index
     try:
-        device_index = torch.cuda.current_device()
-        device_props = torch.cuda.get_device_properties(device_index)
-        total_memory = device_props.total_memory / (1024**3)
-        reserved = torch.cuda.memory_reserved(device_index) / (1024**3)
-        free = total_memory - reserved
-        return {
-            "device": f"cuda:{device_index}",
-            "available_gb": float(total_memory),
-            "free_gb": float(free),
-        }
-    except Exception:
-        return {
-            "device": f"cuda:{torch.cuda.current_device() if torch.cuda.is_available() else 'unknown'}",
-            "available_gb": 0.0,
-            "free_gb": 0.0,
-        }
+        if index is None:
+            index = torch.cuda.current_device()
+        free, total = torch.cuda.mem_get_info(index)
+    except (RuntimeError, AssertionError, ValueError, OSError):
+        free = total = 0
+    return {
+        "device": f"cuda:{index if index is not None else 'unknown'}",
+        "available_gb": total / (1024**3),
+        "free_gb": free / (1024**3),
+    }
 
 
 def _compute_tetrahedra_volumes(vertices: torch.Tensor) -> torch.Tensor:

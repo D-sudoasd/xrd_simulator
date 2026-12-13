@@ -1,17 +1,7 @@
-"""
-End-to-end test: Validate crystallite size estimation from simulated powder diffraction.
+"""Simulate ferrite, integrate the detector frame and fit pseudo-Voigt peaks.
 
-This test:
-1. Generates a 10,000 grain ferrite (BCC iron) polycrystal with 50nm grain size
-2. Simulates diffraction over 30° rotation (full powder rings)
-3. Renders using Airy method (includes Scherrer broadening)
-4. Integrates azimuthally using pyFAI
-5. Fits peaks with pseudo-Voigt profile using scipy
-6. Estimates crystallite size via Scherrer equation
-7. Compares estimated grain size against ground truth
-
-This validates the entire pipeline from crystal structure to detector output to
-crystallographic grain size analysis.
+Check the mesh dimensions and internal Scherrer widths independently of the
+fitted sizes. The fit reports the combined effects of sampling, PSF and shape.
 """
 
 import os
@@ -207,9 +197,7 @@ def pseudo_voigt_function(x, amplitude, center, fwhm, eta):
 
 def fit_voigt_peak(x_data, y_data, center_guess, verbose=False):
     """
-    Fit a Voigt/pseudo-Voigt profile to a peak.
-
-    Tries pseudo-Voigt first (more stable), falls back to pure Voigt.
+    Fit a normalized pseudo-Voigt with a free Lorentzian fraction.
 
     Args:
         x_data: 2theta values around the peak
@@ -299,7 +287,7 @@ class TestCrystalliteSize(unittest.TestCase):
     """
     Validate crystallite size estimation from simulated powder diffraction.
 
-    Tests 100 nm target crystallite size with comprehensive plotting.
+    Compare fitted sizes with the volume-equivalent diameter.
     """
 
     @classmethod
@@ -518,16 +506,11 @@ class TestCrystalliteSize(unittest.TestCase):
         plt.tight_layout()
 
     def test_powder_pattern_with_scherrer(self):
-        """
-        Main test: Simulate powder pattern and verify Scherrer estimation.
-
-        OPTIMAL CONDITIONS for grain size estimation:
-        - 20 keV energy (larger FWHM than high-energy)
-        - 500mm detector distance
-        - 50µm pixel size
-        - This setup can measure ~10-60nm crystallites reliably
-        """
-        target_size_nm = TARGET_SIZE_NM  # 20nm gives FWHM ~28 pixels (well sampled)
+        """Check the configured size and widths before fitting the rendered data."""
+        target_size_nm = TARGET_SIZE_NM
+        state = np.random.get_state()
+        self.addCleanup(np.random.set_state, state)
+        np.random.seed(10)
 
         print("\n" + "=" * 80)
         print(f"CRYSTALLITE SIZE ESTIMATION TEST - {target_size_nm}nm VALIDATION")
@@ -564,22 +547,20 @@ class TestCrystalliteSize(unittest.TestCase):
         volumes = polycrystal.mesh_lab.evolumes
         if hasattr(volumes, "cpu"):
             volumes = volumes.cpu().numpy()
-        avg_volume = np.mean(np.abs(volumes))
-        expected_size_A = 2.0 * (3 * avg_volume / (4 * np.pi)) ** (1 / 3) * 10000
-        expected_size_nm = expected_size_A / 10.0
-        # Calculate target volume from target crystallite size (for reporting)
-        target_radius_um = (
-            target_size_nm / 10000.0 / 2.0
-        )  # nm -> Angstrom -> µm, diameter to radius
+        avg_volume = np.mean(volumes)
+        expected_size_nm = 2 * (3 * avg_volume / (4 * np.pi)) ** (1 / 3) * 1000
+        target_radius_um = target_size_nm / 1000.0 / 2.0
         target_volume = (4 / 3) * np.pi * target_radius_um**3
         print(f"    Actual average element volume: {avg_volume:.6e} µm³")
         print(
             f"    Effective crystallite size (from volume): {expected_size_nm:.1f} nm"
         )
 
-        # Verify we got the right size
+        # The diameter/radius factor 917.44 is rounded to two decimal places.
+        volume_rtol = (1 + 0.005 / 917.44) ** 3 - 1
+        np.testing.assert_allclose(volumes, target_volume, rtol=volume_rtol, atol=0)
         size_error = abs(expected_size_nm - target_size_nm) / target_size_nm * 100
-        print(f"    Volume error vs target: {size_error:.2f}%")
+        print(f"    Diameter error vs target: {size_error:.5f}%")
 
         # Simulate diffraction
         print("\n[2] Computing diffraction...")
@@ -598,21 +579,27 @@ class TestCrystalliteSize(unittest.TestCase):
 
         # Column 23 is scherrer_fwhm according to COLUMN_MAPPING.md
         scherrer_fwhm_rad = peaks_np[:, 23]
+        self.assertGreater(n_peaks, 0)
+        sizes_nm = scherrer_from_fwhm(
+            scherrer_fwhm_rad, self.wavelength, peaks_np[:, 22] / 2
+        )
+        np.testing.assert_allclose(sizes_nm, expected_size_nm, rtol=1e-12, atol=0)
         scherrer_fwhm_deg = np.degrees(scherrer_fwhm_rad)
         print(
             f"    Internal Scherrer FWHM: mean={np.mean(scherrer_fwhm_deg):.4f}°, "
             f"std={np.std(scherrer_fwhm_deg):.4f}°, range=[{np.min(scherrer_fwhm_deg):.4f}°, {np.max(scherrer_fwhm_deg):.4f}°]"
         )
 
-        # Render pattern with NANO mode (GPU accelerated)
-        print("\n[3] Rendering diffraction pattern (NANO mode, GPU)...")
-        pattern, _ = self.detector.render(peaks_dict, frames_to_render=0, method="nano")
+        print(f"\n[3] Rendering diffraction pattern (nano, {get_selected_device()})...")
+        pattern, _ = self.detector.render(peaks_dict, frames_to_render=1, method="nano")
 
         if hasattr(pattern, "cpu"):
             pattern_np = pattern[0].cpu().numpy()
         else:
             pattern_np = np.array(pattern[0])
 
+        self.assertTrue(np.isfinite(pattern_np).all())
+        self.assertGreater(pattern_np.max(), 0)
         print(f"    Non-zero pixels: {np.sum(pattern_np > 0)}")
         print(f"    Max intensity: {np.max(pattern_np):.2e}")
 
@@ -620,9 +607,7 @@ class TestCrystalliteSize(unittest.TestCase):
         print("\n[4] Integrating with pyFAI...")
         ai = self._setup_pyfai_integrator()
 
-        # Use enough bins: at least 5 bins per FWHM
-        # With 0.005° pixel angular size and ~0.1° FWHM, need ~20 bins per FWHM
-        # For 60° coverage, that's ~12000 bins minimum
+        # Integrate in inverse Angstroms before converting the axis to degrees.
         Q_result, I_result = ai.integrate1d(
             pattern_np,
             20000,  # High resolution for accurate FWHM measurement
@@ -744,6 +729,7 @@ class TestCrystalliteSize(unittest.TestCase):
         print("\n[6] Generating plots...")
 
         fig, axes = plt.subplots(2, 2, figsize=(14, 12))
+        self.addCleanup(plt.close, fig)
 
         # Plot 1: 2D diffraction pattern
         ax1 = axes[0, 0]
@@ -848,20 +834,20 @@ CRYSTALLITE SIZE ESTIMATION SUMMARY
 
 Input Configuration:
   • Target crystallite size: {target_size_nm} nm
-  • Mesh element volume: {target_volume:.3e} µm³
+  • Target sphere volume: {target_volume:.3e} µm³
   • Number of grains: {self.n_grains}
   • X-ray wavelength: {self.wavelength:.4f} Å
 
 Verification:
   • Actual mesh volume: {avg_volume:.3e} µm³
   • Effective size (from volume): {expected_size_nm:.1f} nm
-  • Volume accuracy: {100 - size_error:.1f}%
+  • Diameter error: {size_error:.5f}%
 
 Scherrer Analysis:
   • Peaks analyzed: {len(estimated_sizes)}
   • Estimated size: {f"{avg_estimated:.1f} ± {std_estimated:.1f} nm" if avg_estimated else "N/A"}
   • Expected size: {expected_size_nm:.1f} nm
-  • Error: {f"{error_percent:.1f}%" if error_percent else "N/A"}
+  • Error: {f"{error_percent:.1f}%" if error_percent is not None else "N/A"}
 
 {"=" * 45}
 """
@@ -882,7 +868,7 @@ Scherrer Analysis:
         test_reports_dir = os.path.join(os.path.dirname(__file__), "..", "test_reports")
         os.makedirs(test_reports_dir, exist_ok=True)
         output_path = os.path.join(
-            test_reports_dir, "crystallite_size_100nm_analysis.png"
+            test_reports_dir, f"crystallite_size_{target_size_nm:g}nm_analysis.png"
         )
         plt.savefig(output_path, dpi=150, bbox_inches="tight")
         print(f"    Plot saved to: {output_path}")

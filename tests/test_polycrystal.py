@@ -160,6 +160,30 @@ class TestPolycrystal(unittest.TestCase):
                 nosequences, 5, msg="Few or no rings appeared from diffraction."
             )
 
+    def test_short_sweeps_retain_the_reflection_axis(self):
+        def sweep(degrees):
+            motion = RigidBodyMotion(
+                np.array([0, 0, 1]), np.deg2rad(degrees), np.zeros(3)
+            )
+            return self.polycrystal.diffract(
+                self.beam, motion, detector=self.detector, verbose=False
+            )["peaks"]
+
+        whole = sweep(10.0)
+        first = whole[whole[:, 6].argsort()[:3]]
+        times = first[:, 6].tolist()
+        for count in range(3):
+            start = times[count - 1] if count else 0.0
+            end = times[count]
+            self.assertGreater(end, start)
+            degrees = 10.0 * (start + end) / 2
+            peaks = sweep(degrees)
+            self.assertEqual(peaks.shape, (count, 25))
+            ordered = peaks[peaks[:, 6].argsort()]
+            torch.testing.assert_close(ordered[:, :6], first[:count, :6])
+            torch.testing.assert_close(ordered[:, 6] * degrees, first[:count, 6] * 10)
+            torch.testing.assert_close(ordered[:, 7:24], first[:count, 7:24])
+
     def test_save_and_load(self):
         orientation_lab = utils.ensure_numpy(self.polycrystal.orientation_lab)
         path = os.path.join(

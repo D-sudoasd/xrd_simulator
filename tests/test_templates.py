@@ -234,6 +234,14 @@ class TestUtils(unittest.TestCase):
             sgname="P3221",
             strain_tensor=np.array([[0, 0, 0], [0, 0, 0], [0, 0, 0.01]]),
         )
+        mesh = polycrystal.mesh_lab
+        self.assertEqual(mesh.enod.shape, (50, 4))
+        self.assertEqual(len(mesh.coord), 200)
+        self.assertTrue(torch.all(torch.bincount(mesh.enod.flatten(), minlength=200) == 1))
+        self.assertTrue(torch.all(mesh.evolumes > 0))
+        torch.testing.assert_close(mesh.evolumes, polycrystal.mesh_volumes)
+        vertices = mesh.coord[mesh.enod]
+        torch.testing.assert_close(vertices, vertices[:1].expand_as(vertices))
         for c in polycrystal.mesh_lab.coord:
             self.assertLessEqual(
                 torch.linalg.norm(c).item(),

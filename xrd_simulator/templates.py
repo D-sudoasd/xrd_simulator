@@ -300,16 +300,13 @@ def get_uniform_powder_sample(
     --------
     .. literalinclude:: examples/example_get_uniform_powder_sample.py
     """
-    coord, enod, node_number = [], [], 0
+    # Grains overlap in space, but each has four independent mesh nodes.
     r = sample_bounding_radius
-    for _ in range(number_of_grains):
-        coord.append([r / np.sqrt(3.0), r / np.sqrt(3.0), -r / np.sqrt(3.0)])
-        coord.append([r / np.sqrt(3.0), -r / np.sqrt(3.0), -r / np.sqrt(3.0)])
-        coord.append([-r / np.sqrt(2.0), 0, -r / np.sqrt(2.0)])
-        coord.append([0, 0, r])
-        enod.append(list(range(node_number, node_number + 4)))
-        node_number += 3
-    coord, enod = np.array(coord), np.array(enod)
+    a, b = r / np.sqrt(3.0), r / np.sqrt(2.0)
+    vertices = np.array([[a, a, -a], [a, -a, -a], [-b, 0, -b], [0, 0, r]])
+    coord = np.tile(vertices, (number_of_grains, 1))
+    # Use the same positive orientation for each signed tetrahedral volume.
+    enod = np.arange(0, len(coord), 4)[:, None] + np.array([0, 2, 1, 3])
     mesh = TetraMesh.generate_mesh_from_vertices(coord, enod)
     orientation = Rotation.random(mesh.number_of_elements).as_matrix()
     element_phase_map = np.zeros((mesh.number_of_elements,)).astype(int)

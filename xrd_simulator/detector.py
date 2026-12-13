@@ -19,14 +19,20 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from torch import Tensor
-import torch.nn.functional as F
-from scipy.special import j1
 
-from xrd_simulator import utils
-from xrd_simulator.cuda import get_selected_device
+from xrd_simulator import _airy, utils
 from xrd_simulator.utils import ensure_numpy, ensure_torch, return_device_memory
 
 torch.set_default_dtype(torch.float64)
+
+
+def _workspace_bytes(device):
+    """Use at most a quarter of free memory for temporary pixel grids."""
+    report = return_device_memory(device)
+    if not report["available_gb"]:  # A memory query failed.
+        return 32 << 20
+    cap = 256 << 20 if device.type == "cuda" else 128 << 20
+    return min(cap, int(report["free_gb"] * (1 << 30) / 4))
 
 
 class Detector:
@@ -62,7 +68,7 @@ class Detector:
         towards ``det_corner_1``.
     gaussian_sigma : float, optional
         Standard deviation of the Gaussian point spread function in pixels.
-        Default is 1.0.
+        Use 0 for a delta response. Default is 1.0.
     kernel_threshold : float, optional
         Intensity threshold used to determine the kernel size. The kernel will
         extend until the Gaussian tail drops below this value. Default is 0.02.
@@ -169,8 +175,13 @@ class Detector:
         self.normal = self.normal / torch.linalg.norm(self.normal)
         self.frames = []
         self.pixel_coordinates = self._get_pixel_coordinates()
-        self.gaussian_sigma = gaussian_sigma
-        self.kernel_threshold = kernel_threshold
+        self.gaussian_sigma = float(gaussian_sigma)
+        self.kernel_threshold = float(kernel_threshold)
+        if not np.isfinite(self.gaussian_sigma) or self.gaussian_sigma < 0:
+            raise ValueError("gaussian_sigma must be finite and non-negative")
+        if not 0 <= self.kernel_threshold < 1:
+            raise ValueError("kernel_threshold must be in [0, 1)")
+        self._verbose = False
         self._max_gaussian_kernel_radius = max_gaussian_kernel_radius
         self.gaussian_kernel = self._generate_gaussian_kernel()
 
@@ -226,6 +237,8 @@ class Detector:
             loaded.ymax = ensure_torch(loaded.ymax)
             loaded.pixel_size_z = ensure_torch(loaded.pixel_size_z)
             loaded.pixel_size_y = ensure_torch(loaded.pixel_size_y)
+            loaded.gaussian_kernel = ensure_torch(loaded.gaussian_kernel)
+            loaded.pixel_coordinates = ensure_torch(loaded.pixel_coordinates)
             return loaded
 
     # ------------------------------------------------------------------
@@ -274,10 +287,10 @@ class Detector:
             Values less than 1 are clamped to 1. Default is 1.
         method : str, optional
             Rendering method: ``'micro'``, ``'nano'``, ``'macro'``, or ``'auto'``.
-            Default is ``'micro'``.
+            Default is ``'auto'``.
         macro_grain_limit : float, optional
-            Volume threshold (cubic microns) above which grains use the macro
-            rendering method. Default is ``pixel_size**3``.
+            Grains at or above this volume (cubic microns) use macro rendering,
+            including when thresholds overlap. Default is ``min(pixel_size)**3``.
         micro_grain_limit : float, optional
             Volume threshold (cubic microns) below which grains use the nano
             rendering method. Default is ``0.001`` (0.1³ cubic microns).
@@ -340,41 +353,31 @@ class Detector:
             )
         elif method == "auto":
             if macro_grain_limit is None:
-                macro_grain_limit = (min(self.pixel_size_y, self.pixel_size_z)) ** 3
-            large_grains_mask = peaks[:, 21] >= macro_grain_limit
-            small_grains_mask = peaks[:, 21] < micro_grain_limit
-            medium_grains_mask = (~large_grains_mask) & (~small_grains_mask)
+                macro_grain_limit = torch.minimum(self.pixel_size_y, self.pixel_size_z) ** 3
+            large = peaks[:, 21] >= macro_grain_limit
+            small = (peaks[:, 21] < micro_grain_limit) & ~large
+            medium = ~(large | small)
 
-            diffraction_frames = torch.zeros(
-                (
-                    frames_to_render,
-                    self.pixel_coordinates.shape[0],
-                    self.pixel_coordinates.shape[1],
-                ),
-                device=peaks.device,
-            )
-
-            # Collect contributions (each returns frames_to_render-length tensors)
-            contrib_macro = self._render_projected_volumes(
-                peaks[large_grains_mask],
-                beam,
-                lab_mesh,
-                rigid_body_motion,
-                frames_to_render,
-                target_dtype,
-            )
-            contrib_micro = self._render_gauss_peaks(
-                peaks[medium_grains_mask], frames_to_render, target_dtype
-            )
-            contrib_nano = self._render_airy_peaks(
-                peaks[small_grains_mask], frames_to_render, target_dtype
-            )
-
-            # Ensure dtype/device matching and add up
-            diffraction_frames = diffraction_frames.to(contrib_nano.device)
-            diffraction_frames += contrib_nano
-            diffraction_frames += contrib_macro
-            diffraction_frames += contrib_micro
+            # Keep the addition order and reuse the first nonempty frame stack.
+            diffraction_frames = None
+            for mask, render, extra in (
+                (small, self._render_airy_peaks, ()),
+                (large, self._render_projected_volumes, (beam, lab_mesh, rigid_body_motion)),
+                (medium, self._render_gauss_peaks, ()),
+            ):
+                group = peaks[mask]
+                if not group.shape[0]:
+                    continue
+                contribution = render(group, *extra, frames_to_render, target_dtype)
+                if diffraction_frames is None:
+                    diffraction_frames = contribution
+                else:
+                    diffraction_frames.add_(contribution)
+                del contribution
+            if diffraction_frames is None:
+                diffraction_frames = peaks.new_zeros(
+                    (frames_to_render, *self.shape), dtype=target_dtype
+                )
         else:
             raise ValueError(
                 f"Invalid method: {method}. Must be one of: 'micro', 'nano', 'macro', or 'auto'"
@@ -522,7 +525,9 @@ class Detector:
             Intersection coordinates ``(zd, yd)`` and incident angles, shape
             ``(N, 3)``.
         """
-        # Handle single vector inputs by adding batch dimension
+        # Use the detector's geometry precision even for float32 peak tables.
+        ray_direction = ray_direction.to(dtype=self.normal.dtype)
+        source_point = source_point.to(dtype=self.normal.dtype)
         if ray_direction.dim() == 1:
             ray_direction = ray_direction.unsqueeze(0)
         if source_point.dim() == 1:
@@ -540,7 +545,7 @@ class Detector:
         ray_dir_norm = ray_direction / torch.norm(ray_direction, dim=1).unsqueeze(-1)
         normal_norm = self.normal / torch.linalg.norm(self.normal)
         cosine_theta = torch.matmul(ray_dir_norm, -normal_norm)
-        incident_angle_deg = torch.arccos(cosine_theta) * (180 / torch.pi)
+        incident_angle_deg = torch.arccos(cosine_theta.clamp(-1, 1)) * (180 / torch.pi)
         return torch.stack((zd, yd, incident_angle_deg), dim=1)
 
     def _get_wrapping_cone(
@@ -768,7 +773,9 @@ class Detector:
                 (peaks.shape[0], 1), dtype=torch.int64, device=peaks.device
             )
         else:
-            bins = torch.linspace(0, 1, steps=frames_to_render + 1).contiguous()
+            bins = torch.linspace(
+                0, 1, steps=frames_to_render + 1, dtype=time.dtype, device=time.device
+            )
             frame = torch.bucketize(time, bins).unsqueeze(1) - 1
             # Clamp frame indices to valid range [0, frames_to_render-1]
             frame = torch.clamp(frame, 0, frames_to_render - 1)
@@ -778,7 +785,7 @@ class Detector:
 
         # Compute intensity factors (scattering strength per unit volume)
         # This is the product of structure, polarization, and Lorentz factors
-        intensity_factors = torch.ones(peaks.shape[0], device=peaks.device)
+        intensity_factors = peaks.new_ones(peaks.shape[0])
         if self.structure_factor:
             intensity_factors = intensity_factors * peaks[:, 5]
         if self.polarization_factor:
@@ -793,9 +800,7 @@ class Detector:
         # Filter out peaks with infinite or invalid intensity factors (geometrically impossible reflections)
         # These occur when Lorentz factor is infinite (eta near 0° or 180°, or theta near 0°)
         valid_intensity_mask = torch.isfinite(peaks[:, 29]) & (peaks[:, 29] > 0)
-        n_invalid = (~valid_intensity_mask).sum().item()
-
-        if n_invalid > 0 and self._verbose:
+        if self._verbose and (n_invalid := (~valid_intensity_mask).sum().item()) > 0:
             import warnings
 
             # Count specific reasons for invalid peaks
@@ -837,7 +842,7 @@ class Detector:
     def _render_gauss_peaks(
         self, peaks, frames_to_render, render_dtype: torch.dtype
     ) -> torch.Tensor:
-        """Render Gaussian peaks — the ``'micro'`` method.
+        r"""Render Gaussian peaks — the ``'micro'`` method.
 
         **Physical motivation (medium grains, ~0.1–10 µm)**
 
@@ -864,8 +869,7 @@ class Detector:
             = G\!\left(\sqrt{\sigma_1^2 + \sigma_2^2}\right)
 
         With ``σ_interp = 0.7`` and ``σ_PSF ≈ 1.0``, this gives
-        ``σ_combined ≈ 1.21``, eliminating the separate convolution pass
-        and providing ~2.7× speedup while producing identical results.
+        ``σ_combined ≈ 1.21``, eliminating the separate convolution pass.
 
         Parameters
         ----------
@@ -887,8 +891,8 @@ class Detector:
         Peak tensor column mapping (after ``peaks_detector_intersection``):
 
         - 0-24: Original columns from polycrystal (grain_index through peak_index)
-        - 25: zd (detector x-coordinate in pixels)
-        - 26: yd (detector y-coordinate in pixels)
+        - 25: zd (distance along the detector z-axis in microns)
+        - 26: yd (distance along the detector y-axis in microns)
         - 27: incident_angle (in degrees)
         - 28: frame (frame index for time-resolved rendering)
         - 29: intensity_factors (scattering strength per unit volume)
@@ -929,8 +933,6 @@ class Detector:
         volumes = peaks[:, 21]  # Element volumes
         intensities = intensity_factors * volumes  # Total peak intensity
 
-        cuda_selected = get_selected_device() == "cuda"
-
         # Gaussian interpolation parameters (OPTIMIZED for performance)
         # Combines interpolation σ_interp + detector PSF σ_detector into single step
         # Mathematical basis: G(σ₁) ⊗ G(σ₂) = G(√(σ₁² + σ₂²))
@@ -939,34 +941,18 @@ class Detector:
         sigma = float((sigma_interp**2 + self.gaussian_sigma**2) ** 0.5)
         radius = max(3, int(3 * sigma) + 1)  # ≈3σ coverage for >99% energy
 
-        # Pre-compute Gaussian neighborhood offsets
         offsets = torch.arange(
-            -radius, radius + 1, dtype=torch.float64, device=pos_z.device
+            -radius, radius + 1, dtype=torch.int32, device=pos_z.device
         )
         dz_grid, dy_grid = torch.meshgrid(offsets, offsets, indexing="ij")
+        dz_flat, dy_flat = dz_grid.flatten(), dy_grid.flatten()
 
-        # Flatten grids for easier processing
-        dz_flat = dz_grid.flatten().to(torch.int32)  # Shape: (25,)
-        dy_flat = dy_grid.flatten().to(torch.int32)  # Shape: (25,)
-
-        # Batch peaks to limit intermediate memory usage. Estimate a batch size based
-        # on free VRAM when CUDA is the selected device; otherwise fall back to a default.
-        approx_bytes_per_peak = 25 * (
-            4 + 4 + 4 + 4 + 4
-        )  # rough int/float32 intermediates per offset
-
-        try:
-            free_bytes = return_device_memory().get("free_gb")
-            target_bytes = free_bytes * 0.5 if free_bytes > 0 else 0
-            batch_size = int(target_bytes / max(approx_bytes_per_peak, 1))
-            batch_size = (
-                max(10_000, min(batch_size, 200_000)) if batch_size > 0 else 50_000
-            )
-        except Exception:
-            batch_size = 50_000
+        # Two pixel grids, distances, weights, mask and int64 scatter indices.
+        bytes_per_peak = dz_flat.numel() * 96
+        batch_size = max(1, _workspace_bytes(peaks.device) // bytes_per_peak)
 
         n_peaks = pos_z.shape[0]
-        n_batches = (n_peaks + batch_size - 1) // batch_size if batch_size > 0 else 1
+        n_batches = (n_peaks + batch_size - 1) // batch_size
         for batch_idx, start in enumerate(range(0, n_peaks, batch_size)):
             end = min(start + batch_size, n_peaks)
             if self._verbose:
@@ -1002,74 +988,43 @@ class Detector:
                 & (weights > 1e-6)
             )  # Only significant weights
 
-            if valid.any():
-                valid_peaks, valid_offsets = valid.nonzero(as_tuple=True)
-                z_coords = z_pixels[valid].long()  # Convert to long for indexing
-                y_coords = y_pixels[valid].long()  # Convert to long for indexing
-                valid_weights = weights[valid]
-                frame_indices = peaks[start:end][
-                    valid_peaks, 28
-                ].long()  # Frame indices for this batch
-
-                diffraction_frames.index_put_(
-                    (frame_indices, z_coords, y_coords),
-                    valid_weights.to(render_dtype),
-                    accumulate=True,
-                )
+            # Locate significant pixels once instead of scanning the mask for
+            # each coordinate and again for the weights.
+            row, offset = valid.nonzero(as_tuple=True)
+            diffraction_frames.index_put_(
+                (
+                    peaks[start:end][row, 28].long(),
+                    z_pixels[row, offset].long(),
+                    y_pixels[row, offset].long(),
+                ),
+                weights[row, offset].to(render_dtype),
+                accumulate=True,
+            )
 
         return diffraction_frames
 
     # 5.b Airy peaks
-    def _estimate_airy_kernel_memory(
-        self,
-        fwhm_rad: torch.Tensor,
-        incident_angles: torch.Tensor,
-    ) -> torch.Tensor:
-        """Estimate memory requirement per peak based on Airy kernel size.
+    def _airy_geometry(self, fwhm_rad, incident_angles):
+        # Retain the detector's existing corner-distance and z-pitch scale.
+        # Reversing the detector normal changes the angle, not a width's sign.
+        distance = torch.linalg.norm(self.det_corner_0)
+        cosine = torch.cos(torch.deg2rad(incident_angles)).abs()
+        widths = fwhm_rad * (distance / cosine) / self.pixel_size_z * 1.1861
+        # One bulk transfer for SciPy, never a device synchronization per peak.
+        widths = widths.detach().cpu().numpy()
+        radii = _airy.radii_for(
+            widths,
+            self.gaussian_sigma,
+            self.kernel_threshold,
+            self.gaussian_kernel.size(0) // 2,
+        )
+        return widths, radii
 
-        Memory scales quadratically with kernel radius. Smaller crystallites have
-        larger FWHM (Scherrer broadening), leading to larger kernels and more
-        memory usage.
-
-        The kernel radius is determined by:
-
-        - Airy: ``first_zero = FWHM_rad * R / pixel_size * 1.1861``
-        - Final radius is approximately 4-5× the characteristic width until
-          intensity drops below threshold.
-
-        Parameters
-        ----------
-        fwhm_rad : torch.Tensor
-            Scherrer FWHM in radians, shape ``(N,)``.
-        incident_angles : torch.Tensor
-            Incident angles in degrees, shape ``(N,)``.
-
-        Returns
-        -------
-        torch.Tensor
-            Estimated memory per peak in bytes, shape ``(N,)``.
-        """
-        detector_distance = torch.linalg.norm(self.det_corner_0)
-        incident_angles_rad = incident_angles * torch.pi / 180
-        R = detector_distance / torch.cos(incident_angles_rad)
-
-        # Compute characteristic width parameter in pixels
-        # Airy: first_zero = FWHM * R / pixel_size * 1.1861
-        char_width = fwhm_rad * R / self.pixel_size_z * 1.1861
-        # Airy needs ~4× first_zero to capture rings
-        kernel_radius = 4.0 * char_width
-
-        # Ensure minimum radius (Gaussian PSF)
-        min_radius = 3.0 * self.gaussian_sigma
-        kernel_radius = torch.maximum(kernel_radius, torch.tensor(min_radius))
-
-        # Kernel size = 2 * radius + 1
-        kernel_size = 2 * kernel_radius.ceil() + 1
-
-        # Memory = kernel_size² × 8 bytes (float64) × overhead factor (4× for buffers)
-        memory_bytes = kernel_size**2 * 8.0 * 4.0
-
-        return memory_bytes
+    def _estimate_airy_kernel_memory(self, fwhm_rad, incident_angles):
+        """Bytes for each unpadded peak, excluding the batch safety factor."""
+        _, radii = self._airy_geometry(fwhm_rad, incident_angles)
+        sizes = _airy.workspace_per_peak(radii)
+        return torch.as_tensor(sizes, device=fwhm_rad.device)
 
     def _render_airy_peaks(
         self,
@@ -1151,274 +1106,65 @@ class Detector:
             Rendered diffraction frames with broadened peaks, shape
             ``(frames, height, width)``.
         """
-        # Early exit for empty peak list
-        if peaks.shape[0] == 0:
-            return torch.zeros(
-                (
-                    frames_to_render,
-                    self.pixel_coordinates.shape[0],
-                    self.pixel_coordinates.shape[1],
-                ),
-                device=self.det_corner_0.device,
-                dtype=render_dtype,
+        frames = peaks.new_zeros((frames_to_render, *self.shape), dtype=render_dtype)
+        if not len(peaks):
+            return frames
+
+        widths, radii = self._airy_geometry(peaks[:, 23], peaks[:, 27])
+        # Allocate for the *padded* square of the widest peak in each batch,
+        # not the sum of its neighbors' individually smaller supports.
+        order = np.argsort(-radii, kind="stable")
+        widths, radii = widths[order], radii[order]
+        peaks = peaks.index_select(0, torch.as_tensor(order, device=peaks.device))
+        budget = _workspace_bytes(peaks.device)
+        start = batch = 0
+        while start < len(peaks):
+            bytes_per_peak = _airy.workspace_per_peak(int(radii[start])) * memory_safety_factor
+            size = max(1, int(budget // bytes_per_peak))
+            end = min(start + size, len(peaks))
+            group = peaks[start:end]
+            kernels = _airy.kernels(
+                widths[start:end],
+                radii[start:end],
+                self.gaussian_sigma,
+                self.kernel_threshold,
+                self.gaussian_kernel,
             )
-
-        # 1. Estimate memory per peak based on kernel fwhm_rad
-        memory_per_peak = (
-            self._estimate_airy_kernel_memory(peaks[:, 23], peaks[:, 27])
-            * memory_safety_factor
-        )
-
-        # 2. Estimate available memory (works for both CPU and GPU)
-        available_bytes = return_device_memory().get("free_gb", 1.0) * (1024**3)
-
-        # 3. Sort peaks by memory (largest first)
-        sort_indices = torch.argsort(memory_per_peak, descending=True)
-        peaks = peaks[sort_indices]
-        memory_per_peak = memory_per_peak[sort_indices]
-
-        # Initialize output frames
-        frames = torch.zeros(
-            (
-                frames_to_render,
-                self.pixel_coordinates.shape[0],
-                self.pixel_coordinates.shape[1],
-            ),
-            device=peaks.device,
-            dtype=render_dtype,
-        )
-
-        # 4-6. Process in batches that fit in available memory
-        n_peaks = peaks.shape[0]
-        start_idx = 0
-        batch_num = 0
-
-        while start_idx < n_peaks:
-            # Find how many peaks fit in available memory
-            cumulative_memory = torch.cumsum(memory_per_peak[start_idx:], dim=0)
-            fits_mask = cumulative_memory <= available_bytes
-            batch_size = max(1, int(fits_mask.sum().item()))
-
-            end_idx = start_idx + batch_size
-            batch_peaks = peaks[start_idx:end_idx]
-
-            # Extract batch data
-            fwhm_rad = batch_peaks[:, 23]
-            incident_angles = batch_peaks[:, 27]
-            zd = batch_peaks[:, 25] / self.pixel_size_z
-            yd = batch_peaks[:, 26] / self.pixel_size_y
-            intensities = batch_peaks[:, 29] * batch_peaks[:, 21]
-
-            # Generate Airy disk kernels
-            kernels = self._airy_kernel_batch(fwhm_rad, incident_angles)
-            kernels = (kernels * intensities.view(-1, 1, 1, 1)).to(render_dtype)
-
-            # Deposit kernels to appropriate frames
-            for frame_idx in range(frames_to_render):
-                frame_mask = batch_peaks[:, 28] == frame_idx
-                if frame_mask.any():
-                    frames[frame_idx] = self._deposit_kernels_batch(
-                        frames[frame_idx],
-                        kernels[frame_mask],
-                        zd[frame_mask],
-                        yd[frame_mask],
-                        render_dtype,
-                    )
-
-            if self._verbose:
-                progress = end_idx / n_peaks
-                utils._print_progress(
-                    progress, f"[Nano] Batch {batch_num + 1}, n={batch_size}"
-                )
-
+            intensities = group[:, 29] * group[:, 21]
+            kernels.mul_(intensities[:, None, None, None])
+            self._deposit_kernels_batch(
+                frames,
+                kernels.to(render_dtype),
+                group[:, 25] / self.pixel_size_z,
+                group[:, 26] / self.pixel_size_y,
+                render_dtype,
+                frame_indices=group[:, 28].long(),
+            )
             del kernels
-            start_idx = end_idx
-            batch_num += 1
+            batch += 1
+            if self._verbose:
+                utils._print_progress(
+                    end / len(peaks), f"[Nano] Batch {batch}, n={end - start}"
+                )
+            start = end
 
-        # Apply Gaussian convolution for detector point spread function
+        # Bound convolution workspace to one frame, even for long scans.
         for i in range(frames_to_render):
             frames[i] = self._conv2d_gaussian_kernel(frames[i])
-
         return frames
 
     def _airy_kernel_batch(
         self, fwhm_rad: torch.Tensor, incident_angles: torch.Tensor
     ) -> torch.Tensor:
-        """Generate multiple 2D Airy disk kernels for crystallite diffraction.
+        """Return centered Airy kernels (N, 1, H, W) for FWHM in rad, angles in deg.
 
-        The Airy disk is the physically correct diffraction pattern from a
-        circular aperture (crystallite). The pattern width scales inversely with
-        crystallite size:
-
-        - Small crystallites → broad Airy patterns
-        - Large crystallites → narrow Airy patterns (approaching delta function)
-
-        The Airy intensity pattern is: ``I(x) = I_0 * [2*J_1(x)/x]^2``
-        where ``x = 3.8317 * r / first_zero_radius`` (first zero of J_1 is at
-        3.8317).
-
-        The FWHM of the Airy pattern is approximately ``0.847 * first_zero_radius``.
-        Therefore: ``first_zero_radius = FWHM / 0.847 ≈ FWHM * 1.181``.
-
-        This ensures that when the Scherrer FWHM is given, the resulting Airy
-        disk has matching FWHM, allowing accurate crystallite size recovery.
-
-        Parameters
-        ----------
-        fwhm_rad : torch.Tensor
-            FWHM values in radians from Scherrer broadening, shape ``(N,)``.
-        incident_angles : torch.Tensor
-            Incident angles in degrees for each peak, shape ``(N,)``.
-
-        Returns
-        -------
-        torch.Tensor
-            Batch of normalized Airy disk kernels with shape ``(N, 1, H, W)``.
+        The first zero lies at 1.1861 times the FWHM in pixels. Each sampled
+        profile is normalized before cropping at the retained-energy threshold.
         """
-        detector_distance = torch.linalg.norm(self.det_corner_0)
-        incident_angles_rad = incident_angles * torch.pi / 180
-        R = detector_distance / torch.cos(incident_angles_rad)
-
-        # Convert FWHM in radians to pixel scale
-        fwhm_pixels = fwhm_rad * R / self.pixel_size_z
-
-        # The Airy pattern has FWHM ≈ 0.843 * first_zero_radius
-        # Therefore: first_zero_radius = FWHM / 0.843 ≈ FWHM * 1.1861
-        # This ensures the rendered Airy disk has the correct FWHM for Scherrer recovery
-        AIRY_FWHM_TO_FIRST_ZERO = 1.1861  # = 1 / 0.843
-        first_zero_pixels = fwhm_pixels * AIRY_FWHM_TO_FIRST_ZERO
-
-        sigma = self.gaussian_sigma
-        max_first_zero = first_zero_pixels.max()
-        threshold = self.kernel_threshold / 2
-
-        # Calculate kernel radius - need to capture several Airy rings
-        # Airy pattern decays as 1/x^3 in the tails, so we need larger extent
-        # for small crystallites (broad patterns)
-        # Use ~4 times the first zero to capture sufficient rings
-        radius = torch.tensor(max(4.0 * float(max_first_zero), 8.0))
-
-        # Ensure we also capture Gaussian tails (cap at 128 pixels)
-        max_airy_radius = 128
-        while radius <= max_airy_radius:
-            g_val = torch.exp(-(radius**2) / (2 * sigma**2))
-            if g_val < threshold:
-                break
-            radius = radius * 2
-        if radius > max_airy_radius:
-            if self._verbose:
-                print(
-                    f"Airy kernel radius should be {radius.item()} but limited to {max_airy_radius}"
-                )
-            radius = torch.tensor(max_airy_radius)
-
-        ax = torch.arange(-radius, radius + 1, dtype=torch.float64)
-        yy, zz = torch.meshgrid(ax, ax, indexing="ij")
-        r = torch.sqrt(yy**2 + zz**2)
-
-        kernels = []
-        max_size = 0
-
-        # First zero of J_1(x) occurs at x ≈ 3.8317
-        FIRST_ZERO_J1 = 3.8317
-
-        def airy_profile(
-            r: npt.NDArray, first_zero: float, sigma: float
-        ) -> npt.NDArray:
-            """Compute Airy disk profile convolved with Gaussian PSF.
-
-            The Airy intensity pattern is: ``I(x) = [2*J_1(x)/x]^2``
-            where ``x = 3.8317 * r / first_zero_radius``.
-
-            The first zero of J_1(x) is at x = 3.8317, so the pattern's
-            first zero occurs at r = first_zero_radius.
-
-            For r=0, the pattern has value 1 (use L'Hôpital's rule).
-
-            Parameters
-            ----------
-            r : numpy.ndarray
-                Radial distances in pixels.
-            first_zero : float
-                First zero radius of Airy pattern in pixels.
-            sigma : float
-                Gaussian width for instrument broadening within the Airy kernel.
-
-            Returns
-            -------
-            numpy.ndarray
-                Computed Airy disk values (normalized later).
-            """
-            # Scale r so that first zero occurs at r = first_zero
-            # x = 3.8317 * r / first_zero, so at r = first_zero, x = 3.8317
-            x = np.where(r == 0, 1e-10, FIRST_ZERO_J1 * r / first_zero)
-
-            # Airy pattern: [2*J_1(x)/x]^2
-            # Handle small x separately to avoid numerical issues
-            airy = np.where(
-                np.abs(x) < 1e-8,
-                1.0,  # At center, the jinc function approaches 1
-                (2 * j1(x) / x) ** 2,
-            )
-
-            # For very small crystallites (broad patterns), the Airy disk dominates
-            # For large crystallites (narrow patterns), convolve with Gaussian PSF
-            if first_zero < sigma:
-                # Pattern is sharper than PSF - convolve with Gaussian
-                # Simple approximation: multiply by Gaussian to smooth
-                gaussian = np.exp(-(r**2) / (2 * sigma**2))
-                return airy * gaussian
-            else:
-                return airy
-
-        r_np = r.cpu().numpy()
-        sigma_np = float(sigma)
-
-        for first_zero in first_zero_pixels:
-            first_zero_np = float(first_zero)
-
-            # For very large crystallites (very small first_zero), use Gaussian kernel
-            if first_zero_np < 0.5:
-                kernel = self.gaussian_kernel
-            else:
-                kernel = ensure_torch(airy_profile(r_np, first_zero_np, sigma_np))
-
-            kernel = kernel / kernel.sum()
-
-            # Crop to significant region using binary search
-            center = kernel.shape[0] // 2
-            left, right = 1, center
-            while left < right:
-                mid = (left + right) // 2
-                window = kernel[
-                    center - mid : center + mid + 1, center - mid : center + mid + 1
-                ]
-                if window.sum() >= 1 - self.kernel_threshold:
-                    right = mid
-                else:
-                    left = mid + 1
-
-            crop_r = left
-            cropped = kernel[
-                center - crop_r : center + crop_r + 1,
-                center - crop_r : center + crop_r + 1,
-            ]
-
-            kernels.append(cropped.unsqueeze(0).unsqueeze(0))
-            max_size = max(max_size, 2 * crop_r + 1)
-
-        # Pad all kernels to same size
-        padded_kernels = []
-        for k in kernels:
-            if k.shape[-1] < max_size:
-                pad = (max_size - k.shape[-1]) // 2
-                k_padded = F.pad(k, (pad, pad, pad, pad), mode="constant", value=0)
-                padded_kernels.append(k_padded.to(device=first_zero_pixels.device))
-            else:
-                padded_kernels.append(k.to(device=first_zero_pixels.device))
-
-        result = torch.cat(padded_kernels, dim=0)
-        return result
+        widths, radii = self._airy_geometry(fwhm_rad, incident_angles)
+        return _airy.kernels(
+            widths, radii, self.gaussian_sigma, self.kernel_threshold, self.gaussian_kernel
+        )
 
     def _deposit_kernels_batch(
         self,
@@ -1427,6 +1173,7 @@ class Detector:
         centers_z: torch.Tensor,
         centers_y: torch.Tensor,
         render_dtype: torch.dtype,
+        frame_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Deposit multiple kernels onto a tensor with sub-pixel precision.
 
@@ -1436,7 +1183,7 @@ class Detector:
         Parameters
         ----------
         tensor : torch.Tensor
-            Target tensor to deposit onto, shape ``(H, W)``.
+            Target tensor of shape ``(H, W)`` or ``(frames, H, W)``.
         kernels : torch.Tensor
             Batch of kernels to deposit, shape ``(N, 1, H, W)``.
         centers_z : torch.Tensor
@@ -1445,62 +1192,32 @@ class Detector:
             Y coordinates for kernel centers (in pixels, sub-pixel precision).
         render_dtype : torch.dtype
             Data type for output values.
+        frame_indices : torch.Tensor, optional
+            Frame index per peak when depositing into a stack.
 
         Returns
         -------
         torch.Tensor
             Updated tensor with deposited kernels.
         """
-        N = kernels.shape[0]
+        height, width = tensor.shape[-2:]
         kh, kw = kernels.shape[-2:]
-        half_h, half_w = kh // 2, kw // 2
-        H, W = tensor.shape
-
-        # Create kernel pixel offsets (relative to center)
-        offsets_z = (
-            torch.arange(kh, device=kernels.device, dtype=torch.float64) - half_h
-        )
-        offsets_y = (
-            torch.arange(kw, device=kernels.device, dtype=torch.float64) - half_w
-        )
-
-        # Build all sub-pixel positions: (N, kh, kw)
-        all_z = centers_z.view(N, 1, 1) + offsets_z.view(1, kh, 1)
-        all_y = centers_y.view(N, 1, 1) + offsets_y.view(1, 1, kw)
-
-        # Expand to full grid and flatten
-        all_z = all_z.expand(N, kh, kw).reshape(-1)
-        all_y = all_y.expand(N, kh, kw).reshape(-1)
-
-        # Flatten kernel values
-        values = kernels.view(N, -1).reshape(-1)
-
-        # Bilinear interpolation: split into integer and fractional parts
-        z0 = all_z.floor().long()
-        y0 = all_y.floor().long()
-        z1 = z0 + 1
-        y1 = y0 + 1
-
-        # Fractional parts for weighting
-        fz = all_z - z0.float()
-        fy = all_y - y0.float()
-
-        # Bilinear weights for 4 corners
-        w00 = (1 - fz) * (1 - fy)  # top-left
-        w01 = (1 - fz) * fy  # top-right
-        w10 = fz * (1 - fy)  # bottom-left
-        w11 = fz * fy  # bottom-right
-
-        # Deposit to all 4 corners with their weights
-        for zi, yi, w in [(z0, y0, w00), (z0, y1, w01), (z1, y0, w10), (z1, y1, w11)]:
-            valid = (zi >= 0) & (zi < H) & (yi >= 0) & (yi < W)
-            if valid.any():
-                tensor.index_put_(
-                    (zi[valid], yi[valid]),
-                    (values[valid] * w[valid]).to(render_dtype),
-                    accumulate=True,
-                )
-
+        # Integer offsets leave the sub-pixel weights unchanged. Keep the
+        # coordinates separable and scatter all frames in four fixed passes.
+        cz = centers_z.double().view(-1, 1, 1)
+        cy = centers_y.double().view(-1, 1, 1)
+        z0, y0 = cz.floor().long(), cy.floor().long()
+        dz, dy = cz - z0, cy - y0
+        z = z0 + torch.arange(kh, device=tensor.device).view(1, -1, 1) - kh // 2
+        y = y0 + torch.arange(kw, device=tensor.device).view(1, 1, -1) - kw // 2
+        prefix = () if frame_indices is None else (frame_indices.view(-1, 1, 1),)
+        for iz, wz in ((z, 1 - dz), (z + 1, dz)):
+            for iy, wy in ((y, 1 - dy), (y + 1, dy)):
+                valid = (iz >= 0) & (iz < height) & (iy >= 0) & (iy < width)
+                values = kernels[:, 0] * (wz * wy)
+                values.masked_fill_(~valid, 0)
+                indices = prefix + (iz.clamp(0, height - 1), iy.clamp(0, width - 1))
+                tensor.index_put_(indices, values.to(render_dtype), accumulate=True)
         return tensor
 
     # 5.c Projected volumes
@@ -1777,7 +1494,7 @@ class Detector:
         torch.Tensor
             Convolved frames with same shape as input.
         """
-        frames = ensure_torch(frames)
+        frames = frames.double() if torch.is_tensor(frames) else ensure_torch(frames)
 
         input_dims = frames.ndim
         if input_dims == 2:
@@ -1785,7 +1502,7 @@ class Detector:
         elif input_dims == 3:
             frames = frames.unsqueeze(1)
 
-        kernel = self.gaussian_kernel.to(frames.dtype).unsqueeze(0).unsqueeze(0)
+        kernel = self.gaussian_kernel.to(frames).unsqueeze(0).unsqueeze(0)
         kernel_padding = kernel.shape[-1] // 2
 
         with torch.no_grad():
@@ -1814,6 +1531,8 @@ class Detector:
         # Get device from det_corner_0 to ensure kernel is on same device
         dev = self.det_corner_0.device
 
+        if self.gaussian_sigma == 0:
+            return self.det_corner_0.new_ones((1, 1))
         sigma = ensure_torch(self.gaussian_sigma).to(dev)
         threshold = self.kernel_threshold
 

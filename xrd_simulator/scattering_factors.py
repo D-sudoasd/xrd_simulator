@@ -32,28 +32,27 @@ def _lorentz(
     >>> k_in = torch.tensor([1., 0., 0.])
     >>> k_out = torch.tensor([[0.5, 0.5, 0.], [0.2, 0.3, 0.1]])
     >>> rot_axis = torch.tensor([0., 0., 1.])
-    >>> lorentz(k_in, k_out, rot_axis)
-    tensor([1.1547, 1.0758])
+    >>> _lorentz(k_in, k_out, rot_axis)
+    tensor([2.0000, 3.3333])
 
     Notes
     -----
-    The Lorentz factor is calculated as :math:`1/|\\mathbf{\\omega}\\cdot\\mathbf{k}_{\\mathrm{in}}\\times\\mathbf{q}|`,
-    where :math:`\\mathbf{\\omega}` is the the rotation axis and :math:`\\mathbf{q}` is the scattering plane normal.
+    For scattering vector q = k_out - k_in, the factor is the squared
+    incident wavenumber divided by the absolute scalar triple product of
+    the incident vector, the unit rotation axis and q.
     """
 
     # re-shape if single vector is given
     kp = k_out.reshape(-1, 3) if k_out.dim() == 1 else k_out
 
     k_norm = torch.linalg.norm(k_in)
-    q = kp - k_in[None :]
-    one_over_l = torch.abs(torch.matmul(torch.cross(k_in, rot_axis), q.T) * (1/k_norm**2))
-
-    # Avoiding div by zero errors
-    tol= 1 / np.sin(np.deg2rad(0.5)) # Degrees
-    condition = one_over_l > tol
-    result = 1/one_over_l
-    result = torch.where(condition, torch.tensor(float("inf")), result)
-    return result.squeeze()
+    q = kp - k_in
+    normal = torch.linalg.cross(k_in, rot_axis)
+    one_over_l = torch.abs(torch.matmul(normal, q.T) * (1 / k_norm**2))
+    tol = 1 / np.sin(np.deg2rad(0.5))
+    result = (1 / one_over_l).masked_fill(one_over_l > tol, float("inf"))
+    # Preserve the reflection axis for (1, 3) input. Only (3,) is a scalar case.
+    return result[0] if k_out.ndim == 1 else result
 
 
 def _polarization(k_out: torch.Tensor, pol_vec: torch.Tensor) -> torch.Tensor | float:
@@ -79,7 +78,7 @@ def _polarization(k_out: torch.Tensor, pol_vec: torch.Tensor) -> torch.Tensor | 
     --------
     >>> k_out = torch.tensor([[0.5, 0.5, 0.], [0., 0.3, 0.7]])
     >>> pol_vec = torch.tensor([0., 0., 1.])
-    >>> polarization(pol_vec, k_out)
+    >>> _polarization(k_out, pol_vec)
     tensor([1.0000, 0.1552])
 
     Notes
