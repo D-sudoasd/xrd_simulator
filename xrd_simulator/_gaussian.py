@@ -1,5 +1,6 @@
 """Bounded, device-local rasterization of finite Gaussian footprints."""
 
+import numpy as np
 import torch
 
 
@@ -34,6 +35,33 @@ def _bounds(shape, centers, precision, cutoff):
     return ends, boxes, a, b, c
 
 
+def _render_cpu_boxes(frame, ends, boxes, params, block):
+    """Accumulate broad spots one at a time into a shared view of the CPU panel."""
+    sizes = ends - boxes[:, 0]
+    active = np.flatnonzero(sizes)
+    # Parallel tensor gathers stay competitive for larger spots with more
+    # CPU threads. Count only spots that intersect the panel. A single box
+    # above the pixel budget requires the chunked tensor path as well.
+    crossover = 768 * min(torch.get_num_threads(), 8)
+    if ends[-1] < crossover * active.size or sizes.max() > block:
+        return False
+    with np.errstate(under="ignore", over="ignore", invalid="ignore"):
+        for i in active:
+            _, width, top, left = boxes[i]
+            bottom = top + sizes[i] // width
+            right = left + width
+            z0, y0, a, b, c, scale, limit = params[i]
+            dz = np.arange(top, bottom)[:, None] - z0
+            dy = np.arange(left, right) - y0
+            arg = dz * (a * dz + b * dy) + dy * (b * dz + c * dy)
+            arg[~(arg < limit)] = np.inf
+            np.negative(arg, out=arg)
+            np.exp(arg, out=arg)
+            arg *= scale
+            frame[top:bottom, left:right] += arg
+    return True
+
+
 def render(shape, centers, scales, precision, cutoff, patch_size, workspace_bytes):
     """Sum only the pixels inside each clipped support, even if a box spans chunks."""
     n = len(centers)
@@ -61,6 +89,17 @@ def render(shape, centers, scales, precision, cutoff, patch_size, workspace_byte
     # 64-bit coordinates, gathered parameters and expression temporaries.
     # A single wide spot is split as well; no grid scales as N * H * W.
     block = max(1, min(int(patch_size) ** 2 * 1024, workspace_bytes // 256))
+    # A CPU NumPy view saves per-pixel searches on broad supports. Small
+    # spots cost more in loop overhead. Keep derivatives in torch.
+    if (
+        device.type == "cpu" and total >= max(8192, 256 * n)
+        and frame.dtype == torch.float64
+        and not params.requires_grad
+        and torch.autograd.forward_ad.unpack_dual(params).tangent is None
+    ):
+        if _render_cpu_boxes(frame.numpy(), ends.numpy(), boxes.numpy(), params.numpy(), block):
+            return frame
+
     for first in range(0, total, block):
         pixels = torch.arange(first, min(total, first + block), device=device)
         spot = torch.searchsorted(ends, pixels, right=True)
