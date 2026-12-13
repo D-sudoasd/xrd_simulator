@@ -207,9 +207,17 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 import matplotlib.pyplot as plt
 
+from xrd_simulator import configure_device
 from xrd_simulator.beam import GaussianBeam
 from xrd_simulator.detector import Detector
 from xrd_simulator.phase import Phase
+
+from xrd_simulator.utils import ensure_numpy
+
+# Select a device before creating the beam, detector and sample.
+# The default is CPU. For the CUDA path use configure_device("cuda").
+configure_device("cpu", verbose=False)
+rng = np.random.default_rng(421)
 
 # Define the beam.
 gaussian_beam = GaussianBeam(
@@ -248,7 +256,7 @@ from xrd_simulator.gaussian_crystal_model import GaussianSubgrain, GaussianPolyc
 
 # Utility function to generate random symmetric tensors
 def make_random_tensor(axis_1, axis_2):
-    random_direction = np.random.normal(size=3)
+    random_direction = rng.normal(size=3)
     random_direction = random_direction/np.linalg.norm(random_direction)
     tensor = axis_1**2 * np.eye(3) + (axis_2**2-axis_1**2) * np.outer(random_direction, random_direction)
     return tensor
@@ -259,16 +267,16 @@ grain_list = []
 
 for ii in range(N_subgrains):
 
-    position = np.random.uniform(-500, 500, size=(3,))
-    shape_tensor = misorientation_tensor = make_random_tensor(
-        np.random.uniform(200, 50),
-        np.random.uniform(200, 50),
+    position = rng.uniform(-500, 500, size=(3,))
+    shape_tensor = make_random_tensor(
+        rng.uniform(50, 200),
+        rng.uniform(50, 200),
     )
 
-    orientation = R.random().as_matrix()
+    orientation = R.random(random_state=rng).as_matrix()
     misorientation_tensor = make_random_tensor(
-        np.random.uniform(0.01, 0.03),
-        np.random.uniform(0.01, 0.03),
+        rng.uniform(0.01, 0.03),
+        rng.uniform(0.01, 0.03),
     )
 
     strain = np.zeros((3, 3,))
@@ -301,12 +309,34 @@ f = gaussian_polycrystal.diffract(
 )
 ```
 
-Finaly a plot
+The result is a tensor on the selected device. Rows follow the detector z
+direction and columns follow y. The two entries of `pixel_size` are in
+that same order, including when they differ. Positions, translations and
+detector distances must use the same length unit. The incident wavelength
+and unit-cell lengths are in ångströms.
+
+The optional sample pose maps each point to `R @ point + t` in laboratory
+coordinates, with `R = sample_orientation` and `t = sample_translation`.
+The polarization and incident directions rotate without translation.
+Use symmetric positive definite shape and misorientation covariance
+matrices. For pole figures a grain's relative volume is proportional to
+the square root of the determinant of its shape covariance.
+
+A positive `peaks_batch_size` limits the number of reflections projected
+together. The renderer also bounds temporary pixel blocks using available
+memory. The output image and input model must still fit on the device.
+The original Gaussian implementation interchanged unequal pixel pitches,
+omitted the detector translation, left polarization in the laboratory frame
+and used reciprocal volume for pole figures. Recompute affected images
+when comparing results across versions.
+
+Convert the completed frame once for plotting.
 
 ```
+f_host = ensure_numpy(f)
 fig, axs = plt.subplots(1, 3, figsize=(8, 4), width_ratios=(1, 1, 0.1))
-img = axs[0].imshow(np.log10(f+1e-10), cmap="jet", vmax = 6, vmin = 3)
-img = axs[1].imshow(np.log10(f+1e-10), cmap="jet", vmax = 6, vmin = 3)
+img = axs[0].imshow(np.log10(f_host + 1e-10), cmap="jet", vmax = 6, vmin = 3)
+img = axs[1].imshow(np.log10(f_host + 1e-10), cmap="jet", vmax = 6, vmin = 3)
 axs[1].set_xlim(1500, 2200)
 axs[1].set_ylim(2200, 1500)
 fig.colorbar(img, cax = axs[2])

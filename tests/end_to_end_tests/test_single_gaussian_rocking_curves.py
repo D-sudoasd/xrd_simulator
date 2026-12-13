@@ -8,7 +8,7 @@ from xrd_simulator.motion import RigidBodyMotion
 from xrd_simulator.detector import Detector
 from xrd_simulator.gaussian_crystal_model import GaussianSubgrain, GaussianPolycrystal
 from xrd_simulator.beam import GaussianBeam
-from xrd_simulator.utils import ensure_torch
+from xrd_simulator.utils import ensure_numpy, ensure_torch
 from xfab.tools import form_b_mat
 
 ### Parameters
@@ -68,7 +68,7 @@ def align_grain(polycrystal, eta, ):
 
     B = form_b_mat(quartz.unit_cell)
     
-    q = np.array(polycrystal.orientaions[0]) @ B @ hkl_tuple
+    q = ensure_numpy(polycrystal.orientaions[0]) @ B @ hkl_tuple
     print(q)
     theta = np.arcsin(wavelength * np.linalg.norm(q) / 4 / np.pi)
     target_orientation = np.array([-np.sin(theta), np.cos(theta)*np.cos(eta), np.cos(theta)*np.sin(eta)])
@@ -94,7 +94,7 @@ def align_grain(polycrystal, eta, ):
  
     polycrystal.transform(alignment_rotation, 1.0)
 
-    q = np.array(polycrystal.orientaions[0]) @ B @ hkl_tuple
+    q = ensure_numpy(polycrystal.orientaions[0]) @ B @ hkl_tuple
     print(q)
     return alignment_rotation
 
@@ -141,7 +141,7 @@ for ii in range(rocking_steps):
         threshold=10.0,
     )
     polycrystal.transform(motion_rock, 1.0)
-    RSM_simulated[ii] = f
+    RSM_simulated[ii] = ensure_numpy(f)
    
 polycrystal.transform(motion_rock_init, 1.0)
 

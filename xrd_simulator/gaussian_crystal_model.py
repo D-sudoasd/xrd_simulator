@@ -1,22 +1,56 @@
-from scipy.spatial.transform import Rotation as R
+import time
+from numbers import Integral
+
 import numpy as np
 import numpy.typing as npt
 import torch
 from torch import Tensor
+from xfab.tools import form_b_mat
 
-from xrd_simulator.phase import Phase
-from xrd_simulator.utils import ensure_torch
-from xrd_simulator.detector import Detector
-from xrd_simulator.laue import _get_diffraction_arcsegment, _project_misorientation_tensor
 from xrd_simulator.beam import GaussianBeam
+from xrd_simulator.detector import Detector, _workspace_bytes
+from xrd_simulator.laue import _get_diffraction_arcsegment, _project_misorientation_tensor
 from xrd_simulator.motion import RigidBodyMotion
+from xrd_simulator.phase import Phase
 from xrd_simulator.scattering_factors import _polarization
-
-from xfab.tools import form_b_mat, genhkl_base
-from xfab import sg
+from xrd_simulator.utils import ensure_torch
 
 
-import time
+def _stack(values):
+    """Transfer arrays in a single block and accept existing tensors on the device."""
+    if any(torch.is_tensor(x) for x in values):
+        return torch.stack([ensure_torch(x) for x in values])
+    return ensure_torch(np.stack(values))
+
+
+def _precision(covariance, name):
+    if covariance.shape[1:] != (3, 3):
+        raise ValueError(f"{name} must have shape (3, 3) for each grain")
+    symmetric = torch.isclose(covariance, covariance.transpose(1, 2), rtol=1e-10, atol=1e-16)
+    factor, info = torch.linalg.cholesky_ex(covariance)
+    if not (symmetric.all() & torch.isfinite(covariance).all() & (info == 0).all()):
+        raise ValueError(f"{name} must be finite, symmetric and positive definite")
+    return torch.cholesky_inverse(factor)
+
+
+def _reflections(transforms, hkl_vectors, incident, wavelength, tolerance, capacity):
+    """Yield matching grain and plane indices without materializing every pair."""
+    planes = len(hkl_vectors)
+    if not planes:
+        return
+    # Use complete rows where possible. If even one row is too large,
+    # split the planes of a single grain, preserving grain-major order.
+    step = max(1, capacity // planes)
+    for g in range(0, len(transforms), step):
+        for h in range(0, planes, capacity):
+            vectors = hkl_vectors[h:h + capacity] @ transforms[g:g + step].transpose(1, 2)
+            norms = torch.linalg.vector_norm(vectors, dim=2)
+            sine = norms * wavelength / (4 * torch.pi)
+            deviation = (vectors @ incident) / norms + sine
+            row, col = torch.where((sine <= 1) & (deviation.abs() < tolerance))
+            if len(row):
+                yield row + g, col + h, vectors[row, col]
+
 
 class GaussianSubgrain:
     """A `subgrain` has a 3D-gaussian density distribution and a narrow (<=0.1 rad) 3D
@@ -78,13 +112,15 @@ class GaussianPolycrystal:
         self.max_misorientation = max_misorientation
         self.phase = phases_list[0]
 
-        self.positions = torch.stack([ensure_torch(grain.position) for grain in grain_list])
-        self.shape_concentration_tensors = torch.stack([ensure_torch(np.linalg.inv(grain.shape_tensor)) for grain in grain_list])
-
-        self.orientaions = torch.stack([ensure_torch(grain.orientation) for grain in grain_list])
-        self.misori_concentration_tensors = torch.stack([ensure_torch(np.linalg.inv(grain.misorientation_tensor)) for grain in grain_list])
-        
-        self.strains = torch.stack([ensure_torch(grain.strain_tensor) for grain in grain_list])
+        self.positions = _stack([grain.position for grain in grain_list])
+        self.orientaions = _stack([grain.orientation for grain in grain_list])
+        self.strains = _stack([grain.strain_tensor for grain in grain_list])
+        self.shape_concentration_tensors = _precision(
+            _stack([grain.shape_tensor for grain in grain_list]), "shape_tensor"
+        )
+        self.misori_concentration_tensors = _precision(
+            _stack([grain.misorientation_tensor for grain in grain_list]), "misorientation_tensor"
+        )
 
     def diffract(
         self,
@@ -108,155 +144,115 @@ class GaussianPolycrystal:
         sample_orientation : NDArray, optional
             3-by-3 Rotation matrix representing the orientation of the sample
         sample_translation : NDArray, optional
-            3-vector prepresenting the translation of the sample. (the sample is first
+            3-vector representing the translation of the sample. (the sample is first
             rotated about the origin, then translated)
         sample_rotation_during_exposure : NDArray, optional
             3-vector representing a small rotation carried out during the measurement
         verbose : bool, optional
-            If ``True`` print timing information. Default is ``False``.
+            If true, print timing information.
+        threshold : float, optional
+            Non-negative log-intensity cutoff for partiality and pixel support.
+        peaks_batch_size : int, optional
+            Maximum number of reflections per projection batch.
         """
 
+        if not isinstance(peaks_batch_size, Integral) or peaks_batch_size < 1:
+            raise ValueError("peaks_batch_size must be a positive integer")
+        if not np.isfinite(threshold) or threshold < 0:
+            raise ValueError("threshold must be finite and non-negative")
         if verbose:
-            t0 = time.time()
+            t0 = time.perf_counter()
 
-        xray_propagation_direction = beam.xray_dir
-        wavelength = beam.wavelength
-        sample_orientation = ensure_torch(sample_orientation)
-        sample_rotation_during_exposure = ensure_torch(sample_rotation_during_exposure)
-        
-        # Rotate detector and incident beam by inverse of sample-rotation.
-        xray_propagation_direction = torch.einsum('ij,i->j', sample_orientation, ensure_torch(xray_propagation_direction) )
-        detector_origin = detector.pixel_coordinates[0,0]
-        W = np.stack([detector.zdhat, detector.ydhat])
-        detector_norm = torch.einsum('ij,i->j', sample_orientation, ensure_torch(np.cross(W[0,:], W[1,:])))
-        detector_origin = torch.einsum('ij,i->j', sample_orientation, ensure_torch(detector_origin))
-        W = torch.einsum('ij,ui->uj', sample_orientation, ensure_torch(W))
-        pixellengths = torch.tensor([detector.pixel_size_y, detector.pixel_size_z])
+        # X_lab = R @ X_sample + t. Positions need both parts of the inverse
+        # transform; incident, polarization and detector axes need only R.T.
+        rotation = ensure_torch(sample_orientation)
+        translation = ensure_torch(sample_translation)
+        incident = rotation.T @ beam.xray_dir
+        polarization = rotation.T @ beam.polarization_vector
+        origin = rotation.T @ (detector.pixel_coordinates[0, 0] - translation)
+        normal = rotation.T @ detector.normal
+        axes = torch.stack((detector.zdhat, detector.ydhat)) @ rotation
+        pitch = torch.stack((detector.pixel_size_z, detector.pixel_size_y))
+        pixel_axes = axes / pitch[:, None]
 
-        #Compute intersection of grains and beam
-        intersection_pos, intersection_shape_concentration_tensors, beam_intensity_factors, grains_hit\
-            = beam._intersect(
-            ensure_torch(self.positions),
-            ensure_torch(self.shape_concentration_tensors),
-            sample_orientation,
-            sample_translation,
-            self.max_grain_size,
-            threshold = threshold,
+        positions, shapes, beam_scale, hit = beam._intersect(
+            self.positions, self.shape_concentration_tensors, rotation, translation,
+            self.max_grain_size, threshold=threshold,
         )
-
+        image = positions.new_zeros(detector.shape)
+        if not len(positions):
+            return image
+        exposure = rotation.T @ ensure_torch(sample_rotation_during_exposure)
+        spread = torch.linalg.inv(
+            torch.linalg.inv(self.misori_concentration_tensors[hit]) + torch.outer(exposure, exposure)
+        )
         if verbose:
-            print(f'Beam-grain intersection took {time.time()-t0}.')
-            t0 = time.time()
+            print(f"Beam-grain intersection took {time.perf_counter() - t0:.4g} s.")
+            t0 = time.perf_counter()
 
-        # Simulate sample-rotation by adding a rotation to the grain misorientation
-        sample_rotation_during_exposure = ensure_torch(sample_rotation_during_exposure)
-        rotation_vector = torch.einsum('ij,i->j', sample_orientation, sample_rotation_during_exposure)
-        smeared_misorientation_tensors = torch.linalg.inv(
-            torch.linalg.inv(self.misori_concentration_tensors[grains_hit]) + torch.outer(rotation_vector, rotation_vector))
-
-        #Construct some crystal and geometry information.
-        B = torch.Tensor(form_b_mat(self.phase.unit_cell))
-        max_angle = detector._get_wrapping_cone(xray_propagation_direction, np.mean([0, 0, 0]))
-        self.phase._setup_diffracting_planes(wavelength=wavelength, min_bragg_angle=0.0, max_bragg_angle=max_angle+0.1)
-        
-        # Get miller indicies and structure factors
-        miller_indices = torch.Tensor(self.phase.miller_indices)
+        # xfab enumerates allowed planes on the host. Do not combine a
+        # sample-frame ray with laboratory-frame detector corners.
+        angle = detector._get_wrapping_cone(beam.xray_dir, translation)
+        self.phase._setup_diffracting_planes(
+            wavelength=beam.wavelength, min_bragg_angle=0.0, max_bragg_angle=float(angle) + 0.1
+        )
+        miller = ensure_torch(self.phase.miller_indices).reshape(-1, 3)
         if self.phase.structure_factors is not None:
-            structure_factors = torch.sum(ensure_torch(self.phase.structure_factors) ** 2, axis=1)
-            miller_indices = miller_indices[structure_factors > 1e-6]
-            structure_factors = structure_factors[structure_factors > 1e-6]
+            factors = ensure_torch(self.phase.structure_factors).square().sum(dim=1)
+            allowed = factors > 1e-6
+            miller, factors = miller[allowed], factors[allowed]
         else:
-            # If no structure factors provided, use uniform intensity (all ones)
-            structure_factors = torch.ones(miller_indices.shape[0])
-        
-        # Get scattering vectors and scattering angle.
-        h = torch.einsum('ij,hj->hi', B, miller_indices)
-        p_vectors = torch.einsum('ghi,gij,kj->gkh', torch.eye(3)[None,:,:] - self.strains[grains_hit], self.orientaions[grains_hit], h)
-        p_vectors_norm = torch.linalg.norm(p_vectors, axis=-1)
-        theta_angle = torch.asin( p_vectors_norm * wavelength / 4 / np.pi )
+            factors = miller.new_ones(len(miller))
+        hkl_vectors = miller @ ensure_torch(form_b_mat(self.phase.unit_cell)).T
+        identity = torch.eye(3, dtype=positions.dtype, device=positions.device)
+        transforms = (identity - self.strains[hit]) @ self.orientaions[hit]
+        tolerance = threshold * (self.max_misorientation + torch.linalg.vector_norm(exposure))
 
-        # Filter out reflections far from the bragg-condition
-        dp = torch.einsum('i,ghi->gh', xray_propagation_direction, p_vectors) / p_vectors_norm 
-        does_diffract = torch.abs( dp + torch.sin(theta_angle) ) \
-            < threshold * (self.max_misorientation + torch.linalg.norm(sample_rotation_during_exposure)) #IDEA: Consider a per-gaussian max misorientation.
-
-        # Exception if no grains diffract.
-        if not torch.any(does_diffract):
-            return torch.zeros(detector.shape)
-
-        # Select the relevant reflections and flatten the grain- and hkl-indexes.
-        grain_does_diffract, hkl_does_diffract = torch.where(does_diffract) # Don't ask me what this line does
-        misori_concentration_tensors = smeared_misorientation_tensors[grain_does_diffract]
-        p_vectors = p_vectors[does_diffract]
-        shape_concentration_tensors = intersection_shape_concentration_tensors[grain_does_diffract]
-
-        if verbose:
-            print(f'Bragg-condition filterin took {time.time()-t0}. ({does_diffract.shape[0]*does_diffract.shape[1]} -> {torch.sum(does_diffract)})')
-            t0 = time.time()
-
-        # Find the parameters of the scattered rays.
-        mean_scattering_directions, log_partialities, normalization_factors, outgoing_beam_divergence_tensor = _get_diffraction_arcsegment(
-            p_vectors,
-            misori_concentration_tensors,
-            xray_propagation_direction,
-            wavelength,
+        # Bound both the grain x hkl search and the much larger per-hit
+        # matrix inversions. Retain the user's smaller explicit peak limit.
+        available = _workspace_bytes(positions.device)
+        batch = min(int(peaks_batch_size), max(1, available // 4096))
+        matches = _reflections(
+            transforms, hkl_vectors, incident, beam.wavelength, tolerance, max(1, available // 128)
         )
+        count = 0
+        for grains, planes, vectors in matches:
+            for first in range(0, len(grains), batch):
+                section = slice(first, first + batch)
+                rows, cols = grains[section], planes[section]
+                directions, partial, norm, divergence = _get_diffraction_arcsegment(
+                    vectors[section], spread[rows], incident, beam.wavelength
+                )
+                cosine = directions @ normal
+                distance = ((origin - positions[rows]) @ normal) / cosine
+                # Only forward intersections can reach the detector.
+                keep = torch.where(
+                    (partial > -threshold) & (distance >= 0) & torch.isfinite(distance)
+                )[0]
+                if not len(keep):
+                    continue
+                count += len(keep)
+                rows, cols = rows[keep], cols[keep]
+                directions, distance = directions[keep], distance[keep]
+                projected, thickness = self.splat_grainshapes(directions, shapes[rows], axes, pitch)
+                intercept = positions[rows] + distance[:, None] * directions
+                centers = (intercept - origin) @ pixel_axes.T
+
+                blur = divergence[keep] * distance[:, None, None].square()
+                blur = pixel_axes @ blur @ pixel_axes.T
+                precision = torch.linalg.inv(torch.linalg.inv(projected) + blur)
+                spread_scale = torch.sqrt(torch.linalg.det(precision) / torch.linalg.det(projected))
+                scale = (
+                    factors[cols] * thickness * torch.exp(partial[keep]) * norm[keep] * spread_scale
+                    * beam_scale[rows] * _polarization(directions, polarization) * cosine[keep].abs()
+                )
+                image += detector.render_gaussian_splats(
+                    centers, scale, precision, threshold + partial[keep]
+                )
 
         if verbose:
-            print(f'Reciprocal space part took {time.time()-t0}')
-            t0 = time.time()
-
-        # Splat grain realspace shapes (#NOTE Consider using the non-strained non-azimuthally shifted directions to simplify gradients)
-        detectorspace_grainshape_projections, projected_thicknes_scale_factors = self.splat_grainshapes(
-            mean_scattering_directions, shape_concentration_tensors, W, pixellengths,)
-
-        if verbose:
-            print(f'Realspace proj took {time.time()-t0}')
-            t0 = time.time()
-
-        # Ray-trace onto detector plane
-        pos = intersection_pos[grain_does_diffract]
-        ray_lengths = torch.einsum('xi,i->x', detector_origin[None, :] - pos, detector_norm) / torch.einsum('xi,i->x', mean_scattering_directions, detector_norm)
-        point_of_detector_intersection = pos + ray_lengths[:,None] * mean_scattering_directions
-        uv_coords = torch.einsum('xi,vi,v->xv',point_of_detector_intersection - detector_origin[None, :], W, 1/pixellengths)
-
-        # Smearing due to angular divergence of the scattered beam.
-        W_scaled = W * 1 / pixellengths[:, None] #TODO I think this assumes orthorgonal pixel directions.
-        divergence_smearing_tensor = torch.einsum('ui,xij,vj->xuv', W_scaled, outgoing_beam_divergence_tensor * ray_lengths[:, None, None]**2, W_scaled)
-        detspace_splat_concentration = torch.linalg.inv( torch.linalg.inv(detectorspace_grainshape_projections) + divergence_smearing_tensor)
-        intensity_spread_out_factor = torch.sqrt( torch.linalg.det(detspace_splat_concentration) / torch.linalg.det(detectorspace_grainshape_projections) )
-
-        # Collect all intensity modifying factors
-        polarization_factors = _polarization(mean_scattering_directions, beam.polarization_vector)
-        solid_angle_factor = torch.abs(torch.einsum('xi,i->x',mean_scattering_directions, detector_norm))
-        scalefactors = structure_factors[hkl_does_diffract] * projected_thicknes_scale_factors * np.exp(log_partialities) * normalization_factors * intensity_spread_out_factor\
-            * beam_intensity_factors[grain_does_diffract]*polarization_factors*solid_angle_factor
-
-        # Discard reflections too far out on the rocking curve.
-        does_diffract = log_partialities > - 1 * threshold
-
-        if verbose:
-            print(f'Raytracing took {time.time()-t0}')
-            t0 = time.time()
-
-        n_batches = torch.sum(does_diffract) // peaks_batch_size + 1
-        f = torch.zeros(detector.shape)
-
-        for peaks_batch in range(n_batches):
-
-            f += detector.render_gaussian_splats(
-                uv_coords[does_diffract][peaks_batch*peaks_batch_size:(peaks_batch+1)*peaks_batch_size],
-                scalefactors[does_diffract][peaks_batch*peaks_batch_size:(peaks_batch+1)*peaks_batch_size],
-                detspace_splat_concentration[does_diffract][peaks_batch*peaks_batch_size:(peaks_batch+1)*peaks_batch_size],
-                threshold + log_partialities[does_diffract][peaks_batch*peaks_batch_size:(peaks_batch+1)*peaks_batch_size],
-            )
-
-        if verbose:
-            print(f'Rasterization took {time.time()-t0}')
-            t0 = time.time()
-
-        return f
-    
+            print(f"Projected {count} reflections in {time.perf_counter() - t0:.4g} s.")
+        return image
 
     def splat_grainshapes(
         self,
@@ -388,49 +384,27 @@ class GaussianPolycrystal:
             hkl: tuple[int],
         ):
 
-        # A = form_a_mat(self.phase.unit_cell) # WARNING! xfab uses non-compatible A- and B-matrices. The B-matrix is considered the correct one.
-        # B = 2 * np.pi * np.linalg.inv(A).T
-        B = form_b_mat(self.phase.unit_cell)
-        h = torch.tensor(B @ hkl)
-        h = h / torch.linalg.norm(h)
+        """Return unit poles, integrated volume weights and tangent-plane precision."""
+        indices = ensure_torch(hkl)
+        if indices.shape != (3,) or not torch.isfinite(indices).all() or not indices.any():
+            raise ValueError("hkl must be a finite, nonzero three-vector")
+        h = ensure_torch(form_b_mat(self.phase.unit_cell)) @ indices
+        h = h / torch.linalg.vector_norm(h)
+        poles = torch.einsum("gij,sjk,k->gsi", self.orientaions, ensure_torch(self.phase.rot), h)
 
-        levi_cita_symbol = np.zeros((3,3,3))
-        levi_cita_symbol[0, 1, 2] = 1
-        levi_cita_symbol[1, 2, 0] = 1
-        levi_cita_symbol[2, 0, 1] = 1
-        levi_cita_symbol[0, 2, 1] = -1
-        levi_cita_symbol[1, 0, 2] = -1
-        levi_cita_symbol[2, 1, 0] = -1
-        levi_cita_symbol = torch.tensor(levi_cita_symbol)
+        # S is the inverse shape covariance. Gaussian volume is proportional
+        # to det(S)^(-1/2), so doubling all radii must give eight times the mass.
+        _, logdet = torch.linalg.slogdet(self.shape_concentration_tensors)
+        fraction = torch.softmax(-0.5 * logdet, dim=0) / poles.shape[1]
+        precision = self.misori_concentration_tensors
+        along_pole = torch.einsum("gsi,gij,gsj->gs", poles, precision, poles)
+        projected = _project_misorientation_tensor(
+            precision[:, None].expand(-1, poles.shape[1], -1, -1).reshape(-1, 3, 3),
+            poles.reshape(-1, 3),
+        ).reshape(*poles.shape[:2], 3, 3)
+        scale = fraction[:, None] * 2 * torch.sqrt(torch.linalg.det(precision)[:, None] / along_pole)
+        return poles, scale, projected
 
-        # TODO reduce the number of symmetries evaluated for low-multiplicity peaks
-        n_symmetries = len(self.phase.rot)
-        
-        volumes = torch.sqrt(torch.linalg.det(self.shape_concentration_tensors))
-        p_vectors = torch.einsum('gij,sjk,k->gsi', self.orientaions, ensure_torch(self.phase.rot), h)        
-        
-        # This is the trick:
-        pTp = torch.einsum('gsi,gij,gsj->gs', p_vectors, self.misori_concentration_tensors, p_vectors)
-        inner_part = self.misori_concentration_tensors[:, None, :, :] - torch.einsum(
-            'gij,gsj,gsk,gkl->gsil',
-            self.misori_concentration_tensors,
-            p_vectors,
-            p_vectors,
-            self.misori_concentration_tensors,
-        ) / pTp[:, :, None, None]
-        projected_misorientation = torch.einsum(
-            'gsj,ijk,gsil,lmn,gsm->gskn',
-            p_vectors,
-            levi_cita_symbol,
-            inner_part,
-            levi_cita_symbol,
-            p_vectors,
-        )
-        
-        scale = 1 / n_symmetries / torch.sum(volumes) * volumes[:, None] * 2 * torch.sqrt(torch.linalg.det(self.misori_concentration_tensors))[:, None] / np.sqrt( pTp )
-
-        return p_vectors, scale, projected_misorientation
-    
     def rasterize_on_unitvector_map(
         self,
         y : Tensor,
@@ -447,7 +421,7 @@ class GaussianPolycrystal:
         n_patches_dim2 = (shape[1]-1)//patch_size+1
 
         # Rasterization
-        f = torch.zeros(shape)
+        f = y.new_zeros(shape)
 
         for patch_index_1 in range(n_patches_dim1):
             for patch_index_2 in range(n_patches_dim2):
@@ -464,7 +438,7 @@ class GaussianPolycrystal:
 
                 # Evaluate gaussians
                 arg = -torch.einsum('pai,xij,paj->xpa', y_patch, T_proj[include_index], y_patch)
-                vals = torch.exp(arg) * scale[include_index, np.newaxis, np.newaxis]
+                vals = torch.exp(arg) * scale[include_index][:, None, None]
                 
                 f[patch_size*patch_index_1:patch_size*(patch_index_1+1),
                   patch_size*patch_index_2:patch_size*(patch_index_2+1)]\

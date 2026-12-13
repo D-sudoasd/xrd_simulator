@@ -11,7 +11,7 @@ from xrd_simulator.detector import Detector
 from xfab.tools import form_b_mat
 from xrd_simulator.gaussian_crystal_model import GaussianSubgrain, GaussianPolycrystal
 from xrd_simulator.beam import GaussianBeam
-from xrd_simulator.utils import ensure_torch
+from xrd_simulator.utils import ensure_numpy, ensure_torch
 
 ### Parameters
 wavelength=0.28523
@@ -41,7 +41,7 @@ def align_grain(polycrystal, grainindex, beam,  hkl_tuple, eta, ):
    phase = polycrystal.phases[phase_index]
    B = form_b_mat(phase.unit_cell)
    
-   q = np.array(polycrystal.orientation_lab[0]) @ B @ hkl_tuple
+   q = ensure_numpy(polycrystal.orientation_lab[0]) @ B @ hkl_tuple
    theta = np.arcsin(beam.wavelength * np.linalg.norm(q) / 4 / np.pi)
    target_orientation = np.array([-np.sin(theta), np.cos(theta)*np.cos(eta), np.cos(theta)*np.sin(eta)])
    current_orientation = q / np.linalg.norm(q)
@@ -130,7 +130,7 @@ alignment_rotation = align_grain(polycrystal, 0, beam, hkl_tuple, eta)
 phase_index = int(polycrystal.element_phase_map[0])
 phase = polycrystal.phases[phase_index]
 B = form_b_mat(phase.unit_cell) 
-q = np.array(polycrystal.orientation_lab[0]) @ B @ hkl_tuple
+q = ensure_numpy(polycrystal.orientation_lab[0]) @ B @ hkl_tuple
 theta = np.arcsin(beam.wavelength * np.linalg.norm(q) / 4 / np.pi)
 
 ### Place detector in the beam

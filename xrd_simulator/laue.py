@@ -156,14 +156,12 @@ def _find_solutions_to_tangens_half_angle_equation(
     return grains, planes, times, G
 
 
-_levi_cita_symbol = np.zeros((3,3,3))
-_levi_cita_symbol[0, 1, 2] = 1
-_levi_cita_symbol[1, 2, 0] = 1
-_levi_cita_symbol[2, 0, 1] = 1
-_levi_cita_symbol[0, 2, 1] = -1
-_levi_cita_symbol[1, 0, 2] = -1
-_levi_cita_symbol[2, 1, 0] = -1
-_levi_cita_symbol = torch.tensor(_levi_cita_symbol)
+def _transverse_precision(T, direction):
+    """Remove the longitudinal component from a batch of precision tensors."""
+    weighted = (T @ direction[:, :, None]).squeeze(-1)
+    longitudinal = (direction * weighted).sum(dim=1)
+    transverse = T - weighted[:, :, None] * weighted[:, None, :] / longitudinal[:, None, None]
+    return transverse, longitudinal
 
 
 def _get_diffraction_arcsegment(
@@ -200,38 +198,36 @@ def _get_diffraction_arcsegment(
         Divergence of the scattered beams in radians, shape ``(N,)``        
     """
 
-    # Project odf in hkl direction.
-    T_proj = _project_misorientation_tensor(T, p_vectors)
-    
+    p_norm = torch.linalg.vector_norm(p_vectors, dim=-1)
+    unit = p_vectors / p_norm[:, None]
+    transverse, longitudinal = _transverse_precision(T, unit)
+    theta = torch.asin(p_norm * wavelength / (4 * torch.pi))
+    incident = xray_propagation_direction[None, :]
+    radial = p_vectors - incident * (p_vectors * incident).sum(dim=1, keepdim=True)
+    radial = radial / torch.linalg.vector_norm(radial, dim=1, keepdim=True)
+    azimuthal = torch.linalg.cross(incident, radial)
+    exact = torch.cos(theta)[:, None] * radial - torch.sin(theta)[:, None] * incident
 
-    # Compute point of "exact bragg condition" in the plane Span(k_0, p)
-    p_norm = torch.linalg.norm(p_vectors, axis=-1)
-    theta_angle = np.asin( p_norm * wavelength / 4 / np.pi )
-    dir_scatteringplane_norm = (p_vectors - xray_propagation_direction[None, :] * np.einsum('xi,i->x', p_vectors, xray_propagation_direction)[:, None] )
-    dir_scatteringplane_norm = dir_scatteringplane_norm / torch.linalg.norm(dir_scatteringplane_norm, axis=-1)[:, None]
-    q_0_unit = torch.cos(theta_angle)[:, None] * dir_scatteringplane_norm - torch.sin(theta_angle)[:, None] * xray_propagation_direction[None, :]
-    dir_scatteringplane_orth = torch.einsum('ijk,j,xk->xi', _levi_cita_symbol, xray_propagation_direction, dir_scatteringplane_norm)
+    # Form small angular residuals BEFORE applying the precision matrix.
+    # At exact Bragg, unit x exact is zero. Contracting exact with the
+    # expanded 3x3 projection first would subtract terms of order 1/sigma².
+    deviation = torch.linalg.cross(unit, exact)
+    tangent = torch.linalg.cross(unit, azimuthal)
+    weighted = (transverse @ tangent[:, :, None]).squeeze(-1)
+    curvature = (tangent * weighted).sum(dim=1)
+    offset = (deviation * weighted).sum(dim=1) / curvature
+    residual = deviation - offset[:, None] * tangent
+    log_partialities = -(residual * (transverse @ residual[:, :, None]).squeeze(-1)).sum(dim=1)
+    normalization = 2 * torch.sqrt(torch.linalg.det(T) / longitudinal / curvature)
 
-    # Compute partiality, mean direction, and azimthal spread
-    A = torch.einsum('xi,xij,xj->x', q_0_unit, T_proj, q_0_unit,)
-    B = torch.einsum('xi,xij,xj->x', q_0_unit, T_proj, dir_scatteringplane_orth,)
-    C = torch.einsum('xi,xij,xj->x', dir_scatteringplane_orth, T_proj, dir_scatteringplane_orth,)
-    
-    azimuthal_divergence = np.sqrt(1 / C) * torch.sin(2*theta_angle) # Trig. term converts from q_roll to psi_azim
-    # radial_divergence = torch.zeros(p_vectors.shape[0]) # Always zero in this model, but we do it like this to be ready
-    #                                                     # for future improvements.
-  
-    outgoing_beam_divergence_tensor = torch.einsum('xi,xj->xij', dir_scatteringplane_orth, dir_scatteringplane_orth) * azimuthal_divergence[:, None, None]**2
-        # + torch.eigsum('xi,xj->xij', k_rad, k_rad) * 1 / radial_divergence**2
-
-    azim_offset = B / C
-    mean_scattering_directions = torch.cos(2*theta_angle)[:, None] * xray_propagation_direction[None, :]\
-        + torch.sin(2*theta_angle)[:, None]*(torch.cos(azim_offset)[:, None]*dir_scatteringplane_norm + torch.sin(azim_offset)[:, None]*dir_scatteringplane_orth)
-    D = torch.einsum('xi,xij,xj->x', p_vectors, T, p_vectors)/ p_norm**2
-    log_partialities = -A + B**2 / C
-    normalization_factors = 2 * torch.sqrt( torch.linalg.det(T) / D / C )
-
-    return mean_scattering_directions, log_partialities, normalization_factors, outgoing_beam_divergence_tensor
+    cos_2theta = torch.cos(2 * theta)[:, None]
+    sin_2theta = torch.sin(2 * theta)[:, None]
+    directions = cos_2theta * incident + sin_2theta * (
+        torch.cos(offset)[:, None] * radial + torch.sin(offset)[:, None] * azimuthal
+    )
+    spread = azimuthal * sin_2theta / torch.sqrt(curvature)[:, None]
+    divergence = spread[:, :, None] * spread[:, None, :]
+    return directions, log_partialities, normalization, divergence
 
 
 def _project_misorientation_tensor(T, p_vectors):
@@ -252,25 +248,13 @@ def _project_misorientation_tensor(T, p_vectors):
     """
 
 
-    p_norm = torch.linalg.norm(p_vectors, axis=-1)
-    D = torch.einsum('xi,xij,xj->x', p_vectors, T, p_vectors)/ p_norm**2
-
-    inner_part = T - torch.einsum(
-        'xij,xj,xk,xkl->xil',
-        T,
-        p_vectors,
-        p_vectors,
-        T,
-    ) / D[:, None, None] / p_norm[:, None, None]**2
-    T_proj = torch.einsum(
-        'xj,ijk,xil,lmn,xm->xkn',
-        p_vectors,
-        _levi_cita_symbol,
-        inner_part,
-        _levi_cita_symbol,
-        p_vectors,
-    ) / p_norm[:, None, None]**2
-    return T_proj
+    unit = p_vectors / torch.linalg.vector_norm(p_vectors, dim=1, keepdim=True)
+    transverse, _ = _transverse_precision(T, unit)
+    # Rows are unit cross e_i. Construct on the input device even if the
+    # backend was selected after this module was imported.
+    axes = torch.eye(3, dtype=p_vectors.dtype, device=p_vectors.device)
+    cross = torch.linalg.cross(unit[:, None, :], axes[None, :, :])
+    return cross @ transverse @ cross.transpose(1, 2)
 
 # ==============================================================================
 # DEPRECATED METHODS - TO BE REMOVED IN FUTURE VERSION

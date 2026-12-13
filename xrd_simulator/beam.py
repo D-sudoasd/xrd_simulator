@@ -512,7 +512,7 @@ class GaussianBeam:
         else:
             self.beam_concentration_tensor = torch.outer(ensure_torch(long_axis_direction), ensure_torch(long_axis_direction)) * 1 / ensure_torch(long_axis_width)**2\
                 + torch.outer(ensure_torch(short_axis_direction), ensure_torch(short_axis_direction)) * 1 / ensure_torch(short_axis_width)**2
-            self.max_width = np.maximum(ensure_torch(long_axis_width), ensure_torch(short_axis_width))
+            self.max_width = torch.maximum(ensure_torch(long_axis_width), ensure_torch(short_axis_width))
 
 
     def _intersect(
@@ -556,7 +556,7 @@ class GaussianBeam:
 
         # Rotate beam by inverse sample rotation
         xray_propagation_direction = torch.einsum('ij,i->j', rotation, self.xray_dir )
-        beam_center = torch.einsum('ij,i->j', rotation, self.beam_center - translation ) #TODO Check how to compose translation and rotations
+        beam_center = rotation.T @ (self.beam_center - ensure_torch(translation))
         beam_concentration_tensor = torch.einsum('ij,ik,kl', rotation, self.beam_concentration_tensor, rotation) 
 
         # Filter by distance to beam

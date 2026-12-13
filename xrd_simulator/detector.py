@@ -20,7 +20,7 @@ import numpy.typing as npt
 import torch
 from torch import Tensor
 
-from xrd_simulator import _airy, utils
+from xrd_simulator import _airy, _gaussian, utils
 from xrd_simulator.utils import ensure_numpy, ensure_torch, return_device_memory
 
 torch.set_default_dtype(torch.float64)
@@ -409,7 +409,7 @@ class Detector:
             scale_factors: Tensor,
             concentration_tensors: Tensor,
             threshold: Tensor,
-            patch_size: int =32,
+            patch_size: int = 32,
         ):
         r"""Basic 2D Gaussian rasterizer. Each gaussian has the expression:
 
@@ -424,10 +424,11 @@ class Detector:
         concentration_tensors : Tensor
             Shape concentration tensors, shape ``(N, 2, 2)``
         threshold : Tensor, shape ``(N,)``
-            Per gaussian threshold value used to truncate the Gaussians. Gaussians are set to zero
-            when the value falls bellow ``scale_factors*torch.exp(-theshold)``.
+            Retain a pixel only when its quadratic form is strictly less
+            than the corresponding threshold.
         patch_size : int
-            For evaluation the detector is split into patches of shize `patch_size` by `patch_size`.
+            Tile length used to cap the number of evaluated pixels in each
+            block. Does not change the profile or detector coordinates.
 
         Returns
         -------
@@ -435,46 +436,10 @@ class Detector:
             Detector image, shape ``self.shape``.
         """
 
-        # assert np.allclose(concentration_tensors[:, 0, 1], concentration_tensors[:, 1, 0])
-
-        u, v = torch.meshgrid(torch.arange(self.shape[0]), torch.arange(self.shape[1]))
-        f = torch.zeros(self.shape)
-        n_patches_dim1 = (self.shape[0]-1)//patch_size+1
-        n_patches_dim2 = (self.shape[1]-1)//patch_size+1
-
-        ### SnugBox algorithm from https://speedysplat.github.io/
-        D = concentration_tensors[:, 0, 1]**2 - concentration_tensors[:, 0, 0]*concentration_tensors[:, 1, 1]
-        x_dargs = torch.sqrt(- threshold * concentration_tensors[:, 0, 1]**2/ D / concentration_tensors[:, 0, 0])
-        sqrt_term = torch.sqrt(D  * x_dargs**2 + threshold * concentration_tensors[:, 1, 1])
-        y_offset = torch.abs((np.abs(concentration_tensors[:, 0, 1]) * x_dargs + sqrt_term)/concentration_tensors[:, 1, 1])
-
-        y_dargs = torch.sqrt(- threshold * concentration_tensors[:, 0, 1]**2/ D / concentration_tensors[:, 1, 1])
-        sqrt_term = torch.sqrt(D  * y_dargs**2 + threshold * concentration_tensors[:, 0, 0])
-        x_offset = torch.abs((np.abs(concentration_tensors[:, 0, 1])* y_dargs + sqrt_term)/concentration_tensors[:, 0, 0])
-
-        # Loop over patches (Should be parallelized)
-        for patch_index_1 in range(n_patches_dim1):    
-            for patch_index_2 in range(n_patches_dim2):
-
-                patch_slice = (slice(patch_size*patch_index_1, patch_size*(patch_index_1+1)),
-                               slice(patch_size*patch_index_2, patch_size*(patch_index_2+1)),)
-                patch_center = torch.Tensor([(patch_index_1+0.5)*patch_size, (patch_index_2+0.5)*patch_size]) 
-
-                # Determine which gaussians bounding boxes intersect this patch
-                in_bbox_x = torch.logical_and(patch_center[0] - 0.5 * patch_size < x_offset + uv_corrds[:,0],
-                                              patch_center[0] + 0.5 * patch_size > -x_offset + uv_corrds[:,0])
-                in_bbox_y = torch.logical_and(patch_center[1] - 0.5 * patch_size < y_offset + uv_corrds[:,1],
-                                              patch_center[1] + 0.5 * patch_size > -y_offset + uv_corrds[:,1])
-                include_index = torch.logical_and(in_bbox_x, in_bbox_y)
-
-                # Evaluate the gaussians
-                local_coords = torch.stack([u[patch_slice][None, :, :] - uv_corrds[include_index, 0, None, None],
-                                            v[patch_slice][None, :, :] - uv_corrds[include_index, 1, None, None],
-                                            ], axis=1)
-                arg = torch.einsum('xiuv,xij,xjuv->xuv' ,local_coords, concentration_tensors[include_index, :, :], local_coords)
-                below_threshold = arg < threshold[include_index, None, None]
-                f[patch_slice] += torch.sum(scale_factors[include_index, None, None] * torch.exp(-arg)*below_threshold, axis=0)
-        return f
+        return _gaussian.render(
+            self.shape, uv_corrds, scale_factors, concentration_tensors, threshold,
+            patch_size, _workspace_bytes(uv_corrds.device),
+        )
 
     # ------------------------------------------------------------------
     # 3. Geometry & coordinate helpers
