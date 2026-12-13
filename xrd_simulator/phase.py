@@ -20,9 +20,40 @@ functions.
 .. _The .cif file used in the above example can be found here.: https://github.com/FABLE-3DXRD/xrd_simulator/blob/main/docs/source/examples/quartz.cif?raw=true
 """
 import numpy as np
-from xfab import tools, structure, sg
+from xfab import sg, tools
 from xfab.tools import form_a_mat
-from xrd_simulator import utils
+
+
+def _miller_indices(cell, name, low, high):
+    """Expand allowed families without consuming the caller's random stream.
+
+    xfab selects the asymmetric unit and applies the extinction conditions.
+    Its all-plane expansion uses random projections to identify duplicates.
+    Sort exact signed triples within each family instead, including Friedel
+    mates. Keep the original increasing sin(theta)/wavelength convention.
+    """
+    families = tools.genhkl_unique(cell, low, high, sgname=name, output_stl=True)
+    if not len(families):
+        return np.empty((0, 3), dtype=np.float64)
+
+    group = sg.sg(sgname=name)
+    rotations = group.rot[:group.nuniq]
+    rotations = np.unique(np.concatenate((rotations, -rotations)), axis=0)
+    h, k, l, stl = families.T
+    representatives = families[np.lexsort((l, k, h, stl)), :3]
+    # Limit the temporary arrays used for symmetry expansion and sorting.
+    step = max(1, 65536 // len(rotations))
+    result = []
+    for start in range(0, len(representatives), step):
+        rows = representatives[start:start + step]
+        expanded = (rows @ rotations).swapaxes(0, 1)
+        order = np.lexsort(np.moveaxis(expanded[:, :, ::-1], 2, 0))
+        sorted_hkl = np.take_along_axis(expanded, order[:, :, None], axis=1)
+        distinct = np.ones(sorted_hkl.shape[:2], dtype=bool)
+        distinct[:, 1:] = np.any(sorted_hkl[:, 1:] != sorted_hkl[:, :-1], axis=2)
+        result.append(sorted_hkl[distinct])
+    return np.concatenate(result)
+
 
 class Phase(object):
     """Defines properties related to a crystal class.
@@ -74,7 +105,7 @@ class Phase(object):
         A = form_a_mat(unit_cell)
         A_inv = np.linalg.inv(A)
         sg_obj = sg.sg(sgname=sgname)
-        self.rot = rots = np.stack([A @ rot_lattce_space @ A_inv for rot_lattce_space in sg_obj.rot])
+        self.rot = np.stack([A @ rotation @ A_inv for rotation in sg_obj.rot])
 
         self.miller_indices = None
         self.structure_factors = None
@@ -102,35 +133,32 @@ class Phase(object):
 
         Notes
         -----
-        This function will skip Miller indices that have zero intensity due to
-        the unit cell structure factor vanishing (i.e., forbidden reflections
-        such as 100 in an FCC will not be included).
+        Systematic absences are applied during enumeration. Where a CIF
+        is present, the caller can also filter on the paired intensities.
+        A failed read or computation leaves the previous pair intact.
         """
-        sintlmin = np.sin(min_bragg_angle) / wavelength
-        sintlmax = np.sin(max_bragg_angle) / wavelength
-        self.miller_indices = tools.genhkl_all(
-            self.unit_cell, sintlmin, sintlmax, sgname=self.sgname)
-        if self.path_to_cif_file is not None:
-            self._set_structure_factors(self.miller_indices)
+        wavelength = float(wavelength)
+        if not np.isfinite(wavelength) or wavelength <= 0:
+            raise ValueError("wavelength must be finite and positive")
+        angles = np.array([float(min_bragg_angle), float(max_bragg_angle)])
+        if not np.isfinite(angles).all() or not 0 <= angles[0] <= angles[1]:
+            raise ValueError("Bragg angle bounds must be finite, non-negative and ordered")
+        low, high = np.sin(angles) / wavelength
+        if not np.isfinite(high) or high < low:
+            raise ValueError("Invalid reciprocal-space limits")
+        miller_indices = _miller_indices(self.unit_cell, self.sgname, low, high)
+        self._set_structure_factors(miller_indices)
 
     def _set_structure_factors(self, miller_indices):
-        """Generate unit cell structure factors for all Miller indices.
+        """Publish the new rows only after their factors have been computed."""
+        factors = None
+        if self.path_to_cif_file is not None:
+            from xrd_simulator.structure_factors import compute_structure_factors_batch
 
-        Uses a vectorised torch implementation that computes all hkl
-        reflections in a single batched pass, giving ≈100× speed-up
-        over the scalar ``xfab.structure.StructureFactor`` loop.
+            factors = compute_structure_factors_batch(
+                miller_indices, self.unit_cell, self.sgname, self.path_to_cif_file
+            )
+            if factors.shape != (len(miller_indices), 2) or not np.isfinite(factors).all():
+                raise ValueError("Expected one finite complex factor per Miller index")
 
-        Parameters
-        ----------
-        miller_indices : numpy.ndarray
-            Miller indices for which to compute structure factors,
-            shape ``(n, 3)``.
-        """
-        from xrd_simulator.structure_factors import compute_structure_factors_batch
-
-        self.structure_factors = compute_structure_factors_batch(
-            miller_indices,
-            self.unit_cell,
-            self.sgname,
-            self.path_to_cif_file,
-        )
+        self.miller_indices, self.structure_factors = miller_indices, factors

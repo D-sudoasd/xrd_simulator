@@ -1,18 +1,15 @@
-"""Vectorized structure-factor computation on torch (CPU or GPU).
+"""Complex X-ray structure factors for ordered Miller indices on CPU or CUDA.
 
-Replaces the per-hkl Python loop over ``xfab.structure.StructureFactor``
-with a single batched tensor operation.  All hkl reflections, atoms,
-and symmetry operations are processed simultaneously, giving ≈100×
-speed-up on CPU and even more on GPU.
-
-The public entry point is :func:`compute_structure_factors_batch`, which
-accepts the same CIF / unit-cell / space-group information used by
-``xfab`` and returns an ``(n_hkl, 2)`` numpy array of ``[F_real, F_imag]``
-values, identical (within floating-point tolerance) to calling
-``xfab.structure.StructureFactor`` in a loop.
+Prepare the asymmetric unit once and process consecutive reflections in
+bounded blocks. Phase and displacement factors use double precision.
 """
 
 from __future__ import annotations
+
+from functools import lru_cache
+from io import BytesIO
+from os import PathLike
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -61,29 +58,8 @@ def _sintl_batch(unit_cell: list[float], hkl: torch.Tensor) -> torch.Tensor:
     return torch.sqrt(part1) / (2 * np.sqrt(part2))
 
 
-def _form_factors_batch(
-    atomtypes: list[str], stl: torch.Tensor
-) -> torch.Tensor:
-    """Batched atomic form factors for all atom types and all stl values.
-
-    Parameters
-    ----------
-    atomtypes : list of str
-        Atom type labels (length ``n_atoms``).
-    stl : torch.Tensor
-        ``sin(θ)/λ`` values, shape ``(n_hkl,)``.
-
-    Returns
-    -------
-    torch.Tensor
-        Form factors, shape ``(n_atoms, n_hkl)``.
-    """
-    # Build coefficient tensors: (n_atoms, 9)
-    coeffs = torch.tensor(
-        [atomlib.formfactor[at] for at in atomtypes],
-        dtype=torch.float64,
-        device=stl.device,
-    )
+def _form_factors_batch(coeffs: torch.Tensor, stl: torch.Tensor) -> torch.Tensor:
+    """Evaluate atomic scattering factors for one block of reflections."""
     a_coef = coeffs[:, :4]       # (n_atoms, 4)
     b_coef = coeffs[:, 4:8]      # (n_atoms, 4)
     c_coef = coeffs[:, 8]        # (n_atoms,)
@@ -111,9 +87,106 @@ def _uij_to_betaij(adp: list[float], unit_cell: list[float]) -> np.ndarray:
     return betaij
 
 
-# ------------------------------------------------------------------ #
-# Public API
-# ------------------------------------------------------------------ #
+def _block_length(device, n_atoms, n_sym):
+    """Bound temporary float64 arrays, including phase and rotated ADP products."""
+    report = utils.return_device_memory(device)
+    limit = (256 if device.type == "cuda" else 64) << 20
+    if report["available_gb"]:
+        limit = min(limit, int(report["free_gb"] * (1 << 30) / 4))
+    else:
+        limit = 32 << 20
+    per_row = 8 * (4 * n_atoms * n_sym + 12 * n_sym + 24 * n_atoms + 48)
+    return max(1, limit // per_row)
+
+
+def _read_model(source, reader):
+    factory = xfab_structure.build_atomlist()
+    factory.CIFread(ciffile=None, cifblkname=None, cifblk=reader(source))
+    return factory.atomlist
+
+
+@lru_cache(maxsize=4)
+def _small_model(content, reader):
+    # Cache only the parsed CPU model, never device tensors or calculated
+    # amplitudes. _Sites treats the parsed atom records as read-only.
+    return _read_model(BytesIO(content), reader)
+
+
+def _model(source):
+    """Read a fresh snapshot every time, including same-size replacements."""
+    if isinstance(source, (str, PathLike)):
+        path = Path(source)
+        if path.is_file():
+            limit = 128 << 10
+            with path.open("rb") as stream:
+                content = stream.read(limit + 1)
+                if len(content) <= limit:
+                    return _small_model(content, utils._cif_open)
+                stream.seek(0)
+                return _read_model(stream, utils._cif_open)
+        source = str(source)
+    return _read_model(source, utils._cif_open)
+
+
+class _Sites:
+    """Device-local constants for one CIF read, never reused across files."""
+
+    def __init__(self, cell, group, model, device):
+        def tensor(data):
+            return torch.as_tensor(np.asarray(data), dtype=torch.float64, device=device)
+
+        atoms = model.atom
+        if not atoms:
+            raise ValueError("No atom sites found in CIF")
+        # Preserve the summation order within each displacement model.
+        simple = [a for a in atoms if a.adp_type != "Uani"]
+        aniso = [a for a in atoms if a.adp_type == "Uani"]
+        atoms = simple + aniso
+        self.cell = cell
+        self.count = len(simple)
+        self.coefficients = tensor([atomlib.formfactor[a.atomtype] for a in atoms])
+        self.weights = tensor([a.occ * a.symmulti / group.nsymop for a in atoms])[:, None]
+        correction = [model.dispersion.get(a.atomtype) for a in atoms]
+        self.dispersion = tensor([(0, 0) if v is None else v for v in correction])
+        self.uiso = tensor([a.adp if a.adp_type == "Uiso" else 0 for a in simple])[:, None]
+        rot = tensor(group.rot)
+        positions = tensor([a.pos for a in atoms])
+        self.sites = torch.einsum("sjk,ak->asj", rot, positions) + tensor(group.trans)
+        self.anisotropic = []
+        for atom in aniso:
+            beta = tensor(_uij_to_betaij(atom.adp, cell))
+            self.anisotropic.append(rot @ beta @ rot.transpose(1, 2))
+
+    def evaluate(self, hkl):
+        """Accumulate real and imaginary amplitudes in the requested row order."""
+        stl = _sintl_batch(self.cell, hkl)
+        real = _form_factors_batch(self.coefficients, stl) + self.dispersion[:, 0:1]
+        imag = self.dispersion[:, 1:2]
+        n = self.count
+        if n:
+            # Isotropic damping is constant across symmetry operations.
+            damping = torch.exp(-8 * np.pi**2 * self.uiso * stl.square())
+            w = self.weights[:n] * damping
+            phase = 2 * np.pi * (self.sites[:n] @ hkl.T)
+            cosine = phase.cos().sum(dim=1)
+            sine = phase.sin().sum(dim=1)
+            freal = (w * (cosine * real[:n] - sine * imag[:n])).sum(dim=0)
+            fimag = (w * (sine * real[:n] + cosine * imag[:n])).sum(dim=0)
+            del phase
+        else:
+            freal = hkl.new_zeros(len(hkl))
+            fimag = hkl.new_zeros(len(hkl))
+
+        # For anisotropic sites the damping depends on the symmetry operation.
+        for i, beta in enumerate(self.anisotropic, start=n):
+            quad = torch.einsum("shk,hk->sh", hkl @ beta, hkl)
+            damping = torch.exp(-quad)
+            phase = 2 * np.pi * (self.sites[i] @ hkl.T)
+            cosine, sine = phase.cos(), phase.sin()
+            freal += self.weights[i] * (damping * (cosine * real[i] - sine * imag[i])).sum(dim=0)
+            fimag += self.weights[i] * (damping * (sine * real[i] + cosine * imag[i])).sum(dim=0)
+        return torch.stack((freal, fimag), dim=1)
+
 
 def compute_structure_factors_batch(
     miller_indices: np.ndarray,
@@ -122,11 +195,7 @@ def compute_structure_factors_batch(
     path_to_cif_file: str,
     device: torch.device | None = None,
 ) -> np.ndarray:
-    """Compute structure factors for all hkl in a single vectorised pass.
-
-    This is a drop-in replacement for the loop over
-    ``xfab.structure.StructureFactor``, but ≈100× faster because the
-    computation is fully batched on torch tensors.
+    """Compute real and imaginary amplitudes for each hkl in bounded blocks.
 
     Parameters
     ----------
@@ -139,7 +208,8 @@ def compute_structure_factors_batch(
     path_to_cif_file : str
         Path to a CIF file from which atom positions, occupancies,
         displacement parameters and (optionally) dispersion corrections
-        are read.
+        are read. Local files are read on each call. Up to four parsed
+        models from files of at most 128 KiB are retained by content.
     device : torch.device or None, optional
         Torch device (``'cpu'``, ``'cuda'``, …).  ``None`` selects the
         device returned by :func:`xrd_simulator.cuda.get_selected_device`.
@@ -152,154 +222,44 @@ def compute_structure_factors_batch(
     """
     if device is None:
         from xrd_simulator.cuda import get_selected_device
-        device = torch.device(get_selected_device())
 
-    # ---- Parse CIF (done once) ----------------------------------------
-    atom_factory = xfab_structure.build_atomlist()
-    cifblk = utils._cif_open(path_to_cif_file)
-    atom_factory.CIFread(ciffile=None, cifblkname=None, cifblk=cifblk)
-    atoms = atom_factory.atomlist.atom
-    dispersion = atom_factory.atomlist.dispersion
-    n_atoms = len(atoms)
+        device = get_selected_device()
+    device = torch.device(device)
+    # Validate on the originating device to avoid an extra CUDA round trip.
+    if torch.is_tensor(miller_indices):
+        raw = miller_indices.detach()
+        valid = (
+            raw.dtype != torch.bool and not raw.is_complex()
+            and (torch.isfinite(raw) & (raw == raw.round())).all()
+        )
+    else:
+        raw = np.asarray(miller_indices)
+        valid = raw.dtype.kind in "iuf" and np.isfinite(raw).all() and np.array_equal(raw, np.rint(raw))
+        # Even a C-contiguous one-row view can retain a negative stride.
+        if not raw.flags.writeable or any(s < 0 for s in raw.strides):
+            raw = raw.copy(order="C")
+    if raw.ndim != 2 or raw.shape[1] != 3 or not valid:
+        raise ValueError("Miller indices must be finite integers with shape (n, 3)")
+    hkl = torch.as_tensor(raw, dtype=torch.float64, device=device)
 
-    # ---- Build space-group matrices (done once) -----------------------
-    mysg = xfab_sg.sg(sgname=sgname)
-    n_sym = mysg.nsymop
-    rot = torch.tensor(np.array(mysg.rot), dtype=torch.float64, device=device)    # (S, 3, 3)
-    trans = torch.tensor(np.array(mysg.trans), dtype=torch.float64, device=device) # (S, 3)
-
-    # ---- hkl tensor ---------------------------------------------------
-    hkl = torch.tensor(miller_indices, dtype=torch.float64, device=device)         # (H, 3)
-    n_hkl = hkl.shape[0]
-
-    # ---- sin(theta)/lambda for each hkl -------------------------------
-    stl = _sintl_batch(unit_cell, hkl)   # (H,)
-
-    # ---- Per-atom data ------------------------------------------------
-    atomtypes = [a.atomtype for a in atoms]
-    positions = torch.tensor(
-        np.array([a.pos for a in atoms]), dtype=torch.float64, device=device
-    )  # (A, 3)
-    occ = torch.tensor(
-        [a.occ for a in atoms], dtype=torch.float64, device=device
-    )  # (A,)
-    symmulti = torch.tensor(
-        [a.symmulti for a in atoms], dtype=torch.float64, device=device
-    )  # (A,)
-    site_pop = occ * symmulti / n_sym  # (A,)
-
-    # ---- Dispersion corrections: fp and fpp per atom ------------------
-    fp_arr = torch.zeros(n_atoms, dtype=torch.float64, device=device)
-    fpp_arr = torch.zeros(n_atoms, dtype=torch.float64, device=device)
-    for i, a in enumerate(atoms):
-        d = dispersion.get(a.atomtype)
-        if d is not None:
-            fp_arr[i] = d[0]
-            fpp_arr[i] = d[1]
-
-    # ---- Atomic form factors: (A, H) ---------------------------------
-    ff = _form_factors_batch(atomtypes, stl)  # (A, H)
-
-    # ---- Displacement factors: expij per atom per hkl -----------------
-    # expij shape target: (A, H)  (scalar per atom×hkl pair)
-    expij = torch.ones(n_atoms, n_hkl, dtype=torch.float64, device=device)
-
-    # Pre-classify atoms by ADP type
-    uiso_mask = []
-    uani_atoms = []
-    for i, a in enumerate(atoms):
-        if a.adp_type == "Uiso":
-            uiso_mask.append(i)
-        elif a.adp_type == "Uani":
-            uani_atoms.append(i)
-        # else: expij stays 1
-
-    if uiso_mask:
-        u_vals = torch.tensor(
-            [atoms[i].adp for i in uiso_mask], dtype=torch.float64, device=device
-        )  # (n_uiso,)
-        idx = torch.tensor(uiso_mask, dtype=torch.long, device=device)
-        # expij[idx, :] = exp(-8π²·U·stl²)
-        expij[idx] = torch.exp(-8 * np.pi**2 * u_vals.unsqueeze(1) * (stl * stl).unsqueeze(0))
-
-    # ---- Symmetry-expanded positions: r = rot @ pos + trans -----------
-    # rot: (S,3,3), positions: (A,3) -> r: (A, S, 3)
-    r = torch.einsum("sjk,ak->asj", rot, positions) + trans.unsqueeze(0)  # (A, S, 3)
-
-    # ---- Phase: 2π * hkl · r  -> (A, S, H) ---------------------------
-    # hkl: (H,3), r: (A,S,3) -> phase: (A,S,H)
-    phase = 2 * np.pi * torch.einsum("hk,ask->ash", hkl, r)  # (A, S, H)
-
-    # ---- Handle Uani: expij depends on symmetry op --------------------
-    if uani_atoms:
-        # For Uani atoms, expij varies per symmetry op and hkl.
-        # We compute it fully: expij_ani shape (n_uani, S, H)
-        # and sum cos/sin contributions per-symop before reducing.
-        # This is the more complex path.
-        #
-        # Strategy: separate Uiso/None atoms (constant expij across symops)
-        # from Uani atoms.  Then combine the two contributions.
-        pass  # handled below in the combined accumulation
-
-    # ---- Accumulate F_real, F_imag ------------------------------------
-    # For the common case (all Uiso or None), expij is constant over symops.
-    #
-    # cos_phase, sin_phase: (A, S, H)
-    cos_phase = torch.cos(phase)
-    sin_phase = torch.sin(phase)
-
-    # Non-Uani atoms: sum over symmetry ops then over atoms
-    # Contribution per atom: site_pop * expij * Σ_s [cos/sin(phase)]
-    non_uani_mask = [i for i in range(n_atoms) if i not in uani_atoms]
-
-    Freal = torch.zeros(n_hkl, dtype=torch.float64, device=device)
-    Fimag = torch.zeros(n_hkl, dtype=torch.float64, device=device)
-
-    if non_uani_mask:
-        idx = torch.tensor(non_uani_mask, dtype=torch.long, device=device)
-        # shapes: cos_sum (n_non, H), sin_sum (n_non, H)
-        cos_sum = cos_phase[idx].sum(dim=1)  # sum over S -> (n_non, H)
-        sin_sum = sin_phase[idx].sum(dim=1)
-
-        sp = site_pop[idx].unsqueeze(1)          # (n_non, 1)
-        ei = expij[idx]                           # (n_non, H)
-        f = ff[idx]                               # (n_non, H)
-        fp_v = fp_arr[idx].unsqueeze(1)           # (n_non, 1)
-        fpp_v = fpp_arr[idx].unsqueeze(1)         # (n_non, 1)
-
-        Freal += (sp * ei * (cos_sum * (f + fp_v) - sin_sum * fpp_v)).sum(dim=0)
-        Fimag += (sp * ei * (sin_sum * (f + fp_v) + cos_sum * fpp_v)).sum(dim=0)
-
-    if uani_atoms:
-        for i in uani_atoms:
-            a = atoms[i]
-            betaij = _uij_to_betaij(a.adp, unit_cell)
-            betaij_t = torch.tensor(betaij, dtype=torch.float64, device=device)  # (3,3)
-
-            # rotated beta per symop: (S,3,3)
-            betaij_rot = torch.einsum(
-                "sij,jk,slk->sil", rot, betaij_t, rot
-            )
-            # hkl·betaij_rot·hkl -> (S,H)
-            # hkl: (H,3), betaij_rot: (S,3,3) -> tmp: (S,H,3)
-            tmp = torch.einsum("hj,sjk->shk", hkl, betaij_rot)
-            # (S,H,3) . (H,3) -> (S,H)  via einsum over k
-            quad = torch.einsum("shk,hk->sh", tmp, hkl)
-            expij_ani = torch.exp(-quad)  # (S,H)
-
-            sp_i = site_pop[i]
-            f_i = ff[i]          # (H,)
-            fp_i = fp_arr[i]
-            fpp_i = fpp_arr[i]
-            cos_ph = cos_phase[i]  # (S,H)
-            sin_ph = sin_phase[i]  # (S,H)
-
-            contrib_real = sp_i * (expij_ani * (cos_ph * (f_i + fp_i) - sin_ph * fpp_i)).sum(dim=0)
-            contrib_imag = sp_i * (expij_ani * (sin_ph * (f_i + fp_i) + cos_ph * fpp_i)).sum(dim=0)
-
-            Freal += contrib_real
-            Fimag += contrib_imag
-
-    # ---- Return as numpy (n, 2) --------------------------------------
-    result = torch.stack([Freal, Fimag], dim=1)  # (H, 2)
-    return result.cpu().numpy()
+    model = _model(path_to_cif_file)
+    group = xfab_sg.sg(sgname=sgname)
+    sites = _Sites(unit_cell, group, model, device)
+    step = _block_length(device, len(model.atom), group.nsymop)
+    result = hkl.new_empty((len(hkl), 2))
+    first = 0
+    while first < len(hkl):
+        last = min(first + step, len(hkl))
+        try:
+            result[first:last] = sites.evaluate(hkl[first:last])
+        except torch.cuda.OutOfMemoryError:
+            # Another process may have used memory since the capacity query.
+            if device.type != "cuda" or last - first == 1:
+                raise
+            step = (last - first) // 2
+            continue
+        first = last
+    values = result.cpu().numpy()
+    if not np.isfinite(values).all():
+        raise ValueError("Non-finite complex structure factor")
+    return values
